@@ -136,11 +136,29 @@ class Engine:
     def _dnb(bgr: np.ndarray, mask: np.ndarray, strength: float) -> np.ndarray:
         lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
         L = lab[..., 0]
-        # blur radii scale with resolution so the effect is consistent at any MP
-        k = max(1.0, (bgr.shape[0] * bgr.shape[1] / 1e6) ** 0.5 / 0.77)
-        b1 = cv2.GaussianBlur(L, (0, 0), 8 * k)
-        b2 = cv2.GaussianBlur(L, (0, 0), 32 * k)
-        lab[..., 0] = np.clip(L - strength * (b1 - b2) * mask, 0, 255)
+        h, w = L.shape
+        # the band is low-frequency: compute it at reduced size for speed
+        scale = min(1.0, 512.0 / max(h, w))
+        if scale < 1.0:
+            Ls = cv2.resize(L, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+            ms = cv2.resize(mask, (Ls.shape[1], Ls.shape[0]), interpolation=cv2.INTER_AREA)
+        else:
+            Ls, ms = L, mask
+        b1 = cv2.GaussianBlur(Ls, (0, 0), 6)
+        # edge-aware wide base: dark hair/background must not bleed into the
+        # skin average, otherwise the band forms dark halos at the hairline
+        b2 = cv2.bilateralFilter(Ls, 0, 12, 24)
+        band = (b1 - b2) * ms
+        # center the correction on the skin: facial skin is brighter than its
+        # wider surround, so the raw band has a positive mean on the mask and
+        # subtracting it would darken the whole face
+        m_sum = float(ms.sum())
+        if m_sum > 0:
+            band = band - (float(band.sum()) / m_sum) * ms
+        band = np.clip(band, -8.0, 8.0)
+        if scale < 1.0:
+            band = cv2.resize(band, (w, h), interpolation=cv2.INTER_LINEAR)
+        lab[..., 0] = np.clip(L - strength * band, 0, 255)
         return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
 
     @staticmethod
@@ -242,7 +260,29 @@ class Engine:
         pred_mg_hwc = rt.smooth_border_mg(h.diffuse_mask, pred_mg_hwc)
         image_hwc = rt.nchw_normalized_to_hwc01(roi_nchw)
         pred = (1.0 - 2.0 * pred_mg_hwc) * image_hwc * image_hwc + 2.0 * pred_mg_hwc * image_hwc
-        return np.clip(pred * 255.0, 0, 255).astype(np.uint8)
+        pred_u8 = np.clip(pred * 255.0, 0, 255).astype(np.uint8)
+        return self._preserve_tone_and_texture(roi_rgb, pred_u8)
+
+    @staticmethod
+    def _preserve_tone_and_texture(orig_rgb: np.ndarray, pred_rgb: np.ndarray) -> np.ndarray:
+        """Keep the model's smoothing but restore the original tone and half the
+        pore texture. The ABPN blend formula darkens wherever its blend map sits
+        below 0.5, which reads as a dull mask on natural skin; and the raw model
+        output removes all texture. Fix in LAB: force the low-frequency L to the
+        original, blend the fine L detail halfway back, and take color (a/b)
+        entirely from the original."""
+        orig_lab = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        pred_lab = cv2.cvtColor(pred_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        oL, pL = orig_lab[..., 0], pred_lab[..., 0]
+        sigma = max(orig_rgb.shape[0], orig_rgb.shape[1]) / 16.0
+        low_o = cv2.GaussianBlur(oL, (0, 0), sigma)
+        low_p = cv2.GaussianBlur(pL, (0, 0), sigma)
+        new_L = pL + (low_o - low_p)
+        hf_o = oL - cv2.GaussianBlur(oL, (0, 0), 2.0)
+        hf_p = pL - cv2.GaussianBlur(pL, (0, 0), 2.0)
+        new_L = new_L + np.clip(hf_o - hf_p, -8.0, 8.0) * 0.5
+        out_lab = np.stack([np.clip(new_L, 0, 255), orig_lab[..., 1], orig_lab[..., 2]], axis=-1)
+        return cv2.cvtColor(out_lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
 
 
 def find_models_dir() -> Path:
