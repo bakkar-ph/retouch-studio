@@ -1,0 +1,42 @@
+# PyInstaller spec for Retouch Studio (Windows, one-folder build)
+# Build: pyinstaller packaging/retouch-studio.spec
+import os
+from pathlib import Path
+
+ROOT = Path(SPECPATH).parent
+MODELS = ROOT / "models"
+
+datas = [(str(MODELS), "models")]
+
+a = Analysis(
+    [str(ROOT / "retouch_studio" / "gui.py")],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=datas,
+    hiddenimports=[
+        "retouch_studio", "retouch_studio.engine", "retouch_studio.reshape",
+        "retouch_studio.upscale", "retouch_studio.cli",
+        "onnxruntime", "mediapipe", "cv2",
+    ],
+    hookspath=[],
+    excludes=["torch", "torchvision", "PyQt5", "PyQt6", "tkinter", "matplotlib"],
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz, a.scripts, [],
+    exclude_binaries=True,
+    name="RetouchStudio",
+    debug=False,
+    strip=False,
+    upx=False,
+    console=False,
+)
+
+coll = COLLECT(
+    exe, a.binaries, a.datas,
+    strip=False, upx=False,
+    name="RetouchStudio",
+)

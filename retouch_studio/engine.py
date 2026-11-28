@@ -1,0 +1,254 @@
+"""Retouch Studio engine - parameterized local AI retouching pipeline.
+
+Stages (all local, ONNX Runtime on CPU):
+  Pass A: face detection (RetinaFace ONNX) + blemish heal (ABPN local nets)
+  Pass B: skin smoothing (ABPN blend-layer UNet) + micro dodge & burn
+          + skin-tone shift (masked by the ABPN skin mask)
+
+Models are loaded per pass and released between passes, so peak RAM stays
+around one pass (~1.5-2 GB) instead of all five models at once.
+
+Whitening is intentionally NOT exposed (it lightens skin).
+"""
+
+from __future__ import annotations
+
+import gc
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+
+from .onnx_skin_retouching.runtime import OrtModel, choose_providers
+import retouch_studio.onnx_skin_retouching.runtime as rt
+from .onnx_skin_retouching.utils import (
+    get_crop_bbox,
+    get_roi_without_padding,
+    hwc_uint8_to_nchw_normalized,
+    resize_on_long_side,
+)
+
+# No resolution cap: every model resizes its own input internally, and face
+# retouching runs on per-face ROIs, so full-resolution files are processed
+# natively. Untouched pixels are copied through bit-identical.
+
+# Skin-tone swatches (OpenCV 8-bit LAB targets), deep -> fair.
+SKIN_TONE_SWATCHES = [
+    ("غامق", (105, 142, 145)),
+    ("قمحي غامق", (130, 141, 148)),
+    ("قمحي", (150, 139, 149)),
+    ("متوسط", (168, 137, 149)),
+    ("فاتح", (188, 135, 148)),
+    ("فاتح جدا", (205, 133, 146)),
+]
+
+
+@dataclass
+class Settings:
+    smoothing: float = 0.7      # 0..1 retouch blend strength
+    heal: float = 0.5           # 0..1 blemish heal blend (0 = off)
+    dnb: float = 0.35           # 0..1 micro dodge & burn strength (0 = off)
+    skin_tone: float = 0.0      # 0..1 skin-tone shift strength (0 = off)
+    skin_tone_index: int = 2    # index into SKIN_TONE_SWATCHES
+
+
+class Engine:
+    def __init__(self, model_dir: os.PathLike | str, providers=None):
+        self.model_dir = Path(model_dir)
+        self.providers = choose_providers(providers)
+        self.face_detector_model: Optional[OrtModel] = None
+        self.local_detection_model: Optional[OrtModel] = None
+        self.local_inpainting_model: Optional[OrtModel] = None
+        self.generator_model: Optional[OrtModel] = None
+        self.skin_mask_model: Optional[OrtModel] = None
+        self._helper = self._make_helper()
+
+    # ---- model lifecycle ---------------------------------------------------
+
+    def _make_helper(self):
+        h = rt.SkinRetoucher.__new__(rt.SkinRetoucher)
+        h.model_dir = self.model_dir
+        h.providers = self.providers
+        h.retouch_degree = 0.7
+        h.whitening_degree = 0.0
+        h.enable_local = True
+        h.min_face_score = 0.5
+        h.input_size = 512
+        h.patch_size = 512
+        h.skin_mask_long_side = 800
+        h.face_detector_long_side = 1024
+        h.face_nms_threshold = 0.4
+        h.diffuse_mask = rt.gen_diffuse_mask()
+        return h
+
+    def _load(self, attr: str, filename: str) -> OrtModel:
+        model = getattr(self, attr)
+        if model is None:
+            model = OrtModel(self.model_dir / filename, self.providers)
+            setattr(self, attr, model)
+        return model
+
+    def _release(self, *attrs: str):
+        for attr in attrs:
+            setattr(self, attr, None)
+        gc.collect()
+
+    def _sync_helper(self):
+        h = self._helper
+        h.face_detector_model = self.face_detector_model
+        h.local_detection_model = self.local_detection_model
+        h.local_inpainting_model = self.local_inpainting_model
+        h.generator_model = self.generator_model
+        h.skin_mask_model = self.skin_mask_model
+
+    # ---- stage helpers -----------------------------------------------------
+
+    def _detect(self, rgb: np.ndarray):
+        self._load("face_detector_model", "face_detector.onnx")
+        self._sync_helper()
+        faces = [d.as_dict() for d in self._helper._detect_faces(rgb)]
+        return get_crop_bbox(faces, min_score=0.5)
+
+    def _heal_roi(self, roi_rgb: np.ndarray) -> np.ndarray:
+        self._load("local_detection_model", "local_detection.onnx")
+        self._load("local_inpainting_model", "local_inpainting.onnx")
+        self._sync_helper()
+        roi_nchw = hwc_uint8_to_nchw_normalized(roi_rgb)
+        fixed = self._helper._retouch_local(roi_nchw)
+        return np.clip(((fixed[0].transpose(1, 2, 0) + 1.0) / 2.0) * 255.0, 0, 255).astype(np.uint8)
+
+    def _skin_mask(self, rgb: np.ndarray) -> np.ndarray:
+        self._load("skin_mask_model", "model.onnx")
+        small, _ = resize_on_long_side(rgb, 800)
+        mask = self.skin_mask_model.run(small.astype(np.float32))[0]
+        mask = np.squeeze(mask)
+        if mask.ndim == 3:
+            mask = mask[0] if mask.shape[0] < mask.shape[-1] else mask[..., 0]
+        mask = cv2.resize(mask, (rgb.shape[1], rgb.shape[0]))
+        mask = np.clip(mask, 0, 1).astype(np.float32)
+        return cv2.GaussianBlur(mask, (0, 0), 3)
+
+    @staticmethod
+    def _dnb(bgr: np.ndarray, mask: np.ndarray, strength: float) -> np.ndarray:
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        L = lab[..., 0]
+        # blur radii scale with resolution so the effect is consistent at any MP
+        k = max(1.0, (bgr.shape[0] * bgr.shape[1] / 1e6) ** 0.5 / 0.77)
+        b1 = cv2.GaussianBlur(L, (0, 0), 8 * k)
+        b2 = cv2.GaussianBlur(L, (0, 0), 32 * k)
+        lab[..., 0] = np.clip(L - strength * (b1 - b2) * mask, 0, 255)
+        return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+    @staticmethod
+    def _skin_tone(bgr: np.ndarray, mask: np.ndarray, target_lab, strength: float) -> np.ndarray:
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        m = mask > 0.35
+        if not np.any(m):
+            return bgr
+        cur_L = float(np.median(lab[..., 0][m]))
+        cur_a = float(np.median(lab[..., 1][m]))
+        cur_b = float(np.median(lab[..., 2][m]))
+        tL, ta, tb = [float(v) for v in target_lab]
+        dL = np.clip(tL - cur_L, -18.0, 18.0)
+        da = np.clip(ta - cur_a, -10.0, 10.0)
+        db = np.clip(tb - cur_b, -10.0, 10.0)
+        k = strength * 0.6
+        lab[..., 0] += dL * k * mask
+        lab[..., 1] += da * k * mask
+        lab[..., 2] += db * k * mask
+        lab = np.clip(lab, 0, 255)
+        return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+    # ---- main entries ------------------------------------------------------
+
+    def process(self, bgr: np.ndarray, s: Settings,
+                progress: Optional[Callable[[str], None]] = None) -> np.ndarray:
+        return self.process_batch([bgr], s, progress=progress)[0]
+
+    def process_batch(self, images, s: Settings,
+                      progress: Optional[Callable[[str], None]] = None) -> list:
+        def note(msg):
+            if progress:
+                progress(msg)
+
+        rgbs = [im[:, :, ::-1].copy() for im in images]
+
+        note("كشف الوجوه")
+        rois_per_image = []
+        for rgb in rgbs:
+            bboxes = self._detect(rgb)
+            rois = []
+            for bbox in bboxes:
+                try:
+                    roi, _, tblr = get_roi_without_padding(rgb, bbox)
+                    rois.append((roi, tblr))
+                except ValueError:
+                    continue
+            rois_per_image.append(rois)
+
+        if s.heal > 0.01:
+            note("إزالة الحبوب")
+            for rois in rois_per_image:
+                for i, (roi, tblr) in enumerate(rois):
+                    healed = self._heal_roi(roi)
+                    rois[i] = (cv2.addWeighted(roi, 1.0 - s.heal, healed, s.heal, 0), tblr)
+        self._release("local_detection_model", "local_inpainting_model")
+
+        if s.smoothing > 0.01:
+            note("تنعيم البشرة")
+            self._load("generator_model", "retouch_generator.onnx")
+            self._sync_helper()
+            for rois in rois_per_image:
+                for i, (roi, tblr) in enumerate(rois):
+                    rois[i] = (self._smooth_with_loaded(roi, s.smoothing), tblr)
+        self._release("generator_model")
+
+        outs = []
+        for rgb, rois in zip(rgbs, rois_per_image):
+            out = rgb.copy()
+            for roi, (t, b, l, r) in rois:
+                out[t:b, l:r] = roi
+            outs.append(out[:, :, ::-1].copy())
+
+        if s.dnb > 0.01 or s.skin_tone > 0.01:
+            note("اللمسات الأخيرة")
+            idx = max(0, min(s.skin_tone_index, len(SKIN_TONE_SWATCHES) - 1))
+            for i, (rgb, bgr_out) in enumerate(zip(rgbs, outs)):
+                mask = self._skin_mask(rgb)
+                if s.dnb > 0.01:
+                    bgr_out = self._dnb(bgr_out, mask, s.dnb)
+                if s.skin_tone > 0.01:
+                    bgr_out = self._skin_tone(bgr_out, mask, SKIN_TONE_SWATCHES[idx][1], s.skin_tone)
+                outs[i] = bgr_out
+        self._release("skin_mask_model", "face_detector_model")
+        return outs
+
+    def _smooth_with_loaded(self, roi_rgb: np.ndarray, degree: float) -> np.ndarray:
+        h = self._helper
+        roi_nchw = hwc_uint8_to_nchw_normalized(roi_rgb)
+        _, _, roi_h, roi_w = roi_nchw.shape
+        image = rt.resize_nchw(roi_nchw, (512, 512), interpolation=cv2.INTER_LINEAR)
+        pred_mg = self.generator_model.run(image)[0]
+        pred_mg = (pred_mg - 0.5) * degree + 0.5
+        pred_mg = np.clip(pred_mg, 0.0, 1.0)
+        pred_mg = rt.resize_nchw(pred_mg, (roi_h, roi_w), interpolation=cv2.INTER_LINEAR)
+        pred_mg_hwc = pred_mg[0].transpose(1, 2, 0)
+        if pred_mg_hwc.ndim == 2:
+            pred_mg_hwc = pred_mg_hwc[..., None]
+        pred_mg_hwc = rt.smooth_border_mg(h.diffuse_mask, pred_mg_hwc)
+        image_hwc = rt.nchw_normalized_to_hwc01(roi_nchw)
+        pred = (1.0 - 2.0 * pred_mg_hwc) * image_hwc * image_hwc + 2.0 * pred_mg_hwc * image_hwc
+        return np.clip(pred * 255.0, 0, 255).astype(np.uint8)
+
+
+def find_models_dir() -> Path:
+    """models/ next to the exe (frozen) or next to the package (dev)."""
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).parent
+    else:
+        base = Path(__file__).resolve().parent.parent
+    return base / "models"
