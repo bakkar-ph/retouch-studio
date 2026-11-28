@@ -9,7 +9,7 @@ from pathlib import Path
 MODELS = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "models"
 MODELS.mkdir(exist_ok=True)
 
-UPSTREAM = "https://media.githubusercontent.com/media/aoguai/skin-retouching-onnxruntime/main"
+UPSTREAM = "https://media.githubusercontent.com/media/aoguai/skin-retouching-onnxruntime/master"
 SWINIR_PTH = "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.pth"
 REALSR_PTH = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 LANDMARKER = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
