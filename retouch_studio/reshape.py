@@ -140,7 +140,7 @@ class FaceWarper:
             if img_crop.size == 0:
                 continue
             warp_mat = cv2.getAffineTransform(tri1_c, tri2_c)
-            warped = cv2.warpAffine(img_crop, warp_mat, (r2[2], r2[3]), flags=cv2.INTER_LINEAR)
+            warped = cv2.warpAffine(img_crop, warp_mat, (r2[2], r2[3]), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             patch = out[r2[1]:r2[1] + r2[3], r2[0]:r2[0] + r2[2]]
             out[r2[1]:r2[1] + r2[3], r2[0]:r2[0] + r2[2]] = patch * (1 - mask) + warped.astype(np.float32) * mask
         return np.clip(out, 0, 255).astype(np.uint8)
