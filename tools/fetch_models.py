@@ -11,20 +11,42 @@ MODELS = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().pa
 MODELS.mkdir(exist_ok=True)
 
 UPSTREAM = "https://media.githubusercontent.com/media/aoguai/skin-retouching-onnxruntime/master"
-# our own ONNX exports (from upstream Apache-2.0/MIT checkpoints) live as release assets
-OWN_RELEASE = "https://github.com/bakkar-ph/retouch-studio/releases/download/models-v1"
+# our own ONNX exports (from upstream Apache-2.0/MIT checkpoints) live as release assets;
+# private-repo assets only download through the API asset URL with Accept: octet-stream
+OWN_REPO = "bakkar-ph/retouch-studio"
+OWN_TAG = "models-v1"
+OWN_ASSETS = {"retouch_generator.onnx", "face_detector.onnx",
+              "local_detection.onnx", "local_inpainting.onnx"}
 SWINIR_PTH = "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.pth"
 REALSR_PTH = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 LANDMARKER = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 
 DOWNLOADS = {
     "model.onnx": f"{UPSTREAM}/model.onnx",
-    "retouch_generator.onnx": f"{OWN_RELEASE}/retouch_generator.onnx",
-    "face_detector.onnx": f"{OWN_RELEASE}/face_detector.onnx",
-    "local_detection.onnx": f"{OWN_RELEASE}/local_detection.onnx",
-    "local_inpainting.onnx": f"{OWN_RELEASE}/local_inpainting.onnx",
+    "retouch_generator.onnx": "own-release",
+    "face_detector.onnx": "own-release",
+    "local_detection.onnx": "own-release",
+    "local_inpainting.onnx": "own-release",
     "face_landmarker.task": LANDMARKER,
 }
+
+
+def _token():
+    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+
+
+def own_release_asset_url(name: str) -> str:
+    import json
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{OWN_REPO}/releases/tags/{OWN_TAG}")
+    req.add_header("Authorization", f"Bearer {_token()}")
+    req.add_header("Accept", "application/vnd.github+json")
+    with urllib.request.urlopen(req) as r:
+        rel = json.load(r)
+    for a in rel["assets"]:
+        if a["name"] == name:
+            return a["url"]
+    raise RuntimeError(f"asset {name} not found in release {OWN_TAG}")
 
 
 def fetch(url: str, dest: Path):
@@ -32,10 +54,15 @@ def fetch(url: str, dest: Path):
         print(f"skip {dest.name}")
         return
     print(f"download {dest.name} ...")
+    api_asset = url == "own-release"
+    if api_asset:
+        url = own_release_asset_url(dest.name)
     req = urllib.request.Request(url)
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    token = _token()
     if token and "github.com" in url:
         req.add_header("Authorization", f"Bearer {token}")
+    if api_asset:
+        req.add_header("Accept", "application/octet-stream")
     with urllib.request.urlopen(req) as r, open(dest, "wb") as f:
         while True:
             chunk = r.read(1 << 20)
