@@ -46,7 +46,8 @@ jobs:
       - name: SHA-256
         shell: pwsh
         run: |
-          (Get-FileHash RetouchStudio-Setup.exe -Algorithm SHA256).Hash | Out-File RetouchStudio-Setup.exe.sha256
+          Move-Item packaging\RetouchStudio-Setup.exe .
+          (Get-FileHash RetouchStudio-Setup.exe -Algorithm SHA256).Hash | Out-File RetouchStudio-Setup.exe.sha256 -Encoding ascii
 
       - name: Create pre-release
         uses: softprops/action-gh-release@v2
