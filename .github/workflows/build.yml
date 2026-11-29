@@ -26,6 +26,8 @@ jobs:
       - name: Fetch models
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
         run: python tools/fetch_models.py models
 
       - name: Build app
