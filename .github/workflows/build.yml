@@ -39,9 +39,9 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: |
-          Get-ChildItem dist | Format-Table Name
-          $dir = (Get-ChildItem dist -Directory | Select-Object -First 1).Name
-          & "C:\Program Files (x86)\NSIS\makensis.exe" /DDIST_DIR="dist\$dir" packaging\installer.nsi
+          $full = (Resolve-Path "dist\RetouchStudio").Path
+          Get-ChildItem $full | Select-Object -First 10 | Format-Table Name, Length
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DDIST_DIR="$full" packaging\installer.nsi
 
       - name: SHA-256
         shell: pwsh
