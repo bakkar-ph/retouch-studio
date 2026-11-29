@@ -3,6 +3,10 @@
 
 !include "MUI2.nsh"
 
+!ifndef DIST_DIR
+!define DIST_DIR "dist\RetouchStudio"
+!endif
+
 Name "Retouch Studio"
 OutFile "RetouchStudio-Setup.exe"
 InstallDir "$PROGRAMFILES64\Retouch Studio"
@@ -16,7 +20,7 @@ RequestExecutionLevel admin
 
 Section "Install"
     SetOutPath "$INSTDIR"
-    File /r "dist\RetouchStudio\*.*"
+    File /r "${DIST_DIR}\*.*"
     CreateShortcut "$DESKTOP\Retouch Studio.lnk" "$INSTDIR\RetouchStudio.exe"
     CreateShortcut "$SMPROGRAMS\Retouch Studio.lnk" "$INSTDIR\RetouchStudio.exe"
     WriteUninstaller "$INSTDIR\uninstall.exe"

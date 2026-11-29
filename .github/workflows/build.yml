@@ -37,8 +37,11 @@ jobs:
         run: choco install nsis -y
 
       - name: Build installer
-        shell: cmd
-        run: '"C:\Program Files (x86)\NSIS\makensis.exe" packaging\installer.nsi'
+        shell: pwsh
+        run: |
+          Get-ChildItem dist | Format-Table Name
+          $dir = (Get-ChildItem dist -Directory | Select-Object -First 1).Name
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DDIST_DIR="dist\$dir" packaging\installer.nsi
 
       - name: SHA-256
         shell: pwsh
