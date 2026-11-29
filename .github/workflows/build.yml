@@ -24,6 +24,8 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Fetch models
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python tools/fetch_models.py models
 
       - name: Build app

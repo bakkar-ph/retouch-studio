@@ -2,6 +2,7 @@
 
 Usage: python tools/fetch_models.py [models_dir]
 """
+import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -10,16 +11,18 @@ MODELS = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().pa
 MODELS.mkdir(exist_ok=True)
 
 UPSTREAM = "https://media.githubusercontent.com/media/aoguai/skin-retouching-onnxruntime/master"
+# our own ONNX exports (from upstream Apache-2.0/MIT checkpoints) live as release assets
+OWN_RELEASE = "https://github.com/bakkar-ph/retouch-studio/releases/download/models-v1"
 SWINIR_PTH = "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.pth"
 REALSR_PTH = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 LANDMARKER = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 
 DOWNLOADS = {
     "model.onnx": f"{UPSTREAM}/model.onnx",
-    "retouch_generator.onnx": f"{UPSTREAM}/retouch_generator.onnx",
-    "face_detector.onnx": f"{UPSTREAM}/face_detector.onnx",
-    "local_detection.onnx": f"{UPSTREAM}/local_detection.onnx",
-    "local_inpainting.onnx": f"{UPSTREAM}/local_inpainting.onnx",
+    "retouch_generator.onnx": f"{OWN_RELEASE}/retouch_generator.onnx",
+    "face_detector.onnx": f"{OWN_RELEASE}/face_detector.onnx",
+    "local_detection.onnx": f"{OWN_RELEASE}/local_detection.onnx",
+    "local_inpainting.onnx": f"{OWN_RELEASE}/local_inpainting.onnx",
     "face_landmarker.task": LANDMARKER,
 }
 
@@ -29,7 +32,16 @@ def fetch(url: str, dest: Path):
         print(f"skip {dest.name}")
         return
     print(f"download {dest.name} ...")
-    urllib.request.urlretrieve(url, dest)
+    req = urllib.request.Request(url)
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token and "github.com" in url:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req) as r, open(dest, "wb") as f:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
     print(f"  {dest.stat().st_size / 1e6:.1f} MB")
 
 
