@@ -67,6 +67,21 @@ def _selftest() -> int:
         lines.append(f"models_dir={models} exists={models.is_dir()}")
         if models.is_dir():
             lines.append("models=" + ", ".join(sorted(p.name for p in models.iterdir())))
+        elif getattr(sys, "frozen", False):
+            raise RuntimeError(f"bundled models folder is missing: {models}")
+
+        if models.is_dir():
+            # Load one real model and run a tiny inference. This is the class of
+            # failure that only appears in the frozen build: bad ONNX Runtime
+            # DLLs, a model that cannot be allocated, the wrong models path.
+            import numpy as np
+
+            eng = engine.Engine(models)
+            eng._load("generator_model", "retouch_generator.onnx")
+            eng._sync_helper()
+            result = eng.generator_model.run(np.zeros((1, 3, 512, 512), dtype=np.float32))
+            lines.append(f"model_inference=ok shape={tuple(result[0].shape)}")
+            eng._release("generator_model")
 
         try:
             app = QApplication.instance() or QApplication(sys.argv[:1])
