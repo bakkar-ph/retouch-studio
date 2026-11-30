@@ -38,7 +38,7 @@ from .colour import Colouriser
 from .teeth import reconstruct as reconstruct_teeth
 
 TEETH_RESTORE_ENABLED = False   # tooth repair does not clearly beat the original yet
-COLOUR_ENABLED = False   # colourisation is not shipped, see MainWindow.__init__
+COLOUR_ENABLED = True    # DeOldify (Artistic) colourisation, see retouch_studio/colour.py
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIEW_LONG_SIDE = 2000
@@ -324,7 +324,7 @@ class Pipeline:
     @property
     def colouriser(self) -> Colouriser:
         if self._colouriser is None:
-            self._colouriser = Colouriser(self.model_dir / "colorization_eccv16.onnx")
+            self._colouriser = Colouriser(self.model_dir / "deoldify_artistic.onnx")
         return self._colouriser
 
     def release_all(self):
@@ -479,14 +479,11 @@ class MainWindow(QMainWindow):
         gd.addWidget(self.lbl_defects, 3, 0, 1, 2)
         iv.addWidget(grp_d)
 
-        # Colourisation is deliberately NOT shipped: on the test photos the
-        # model still puts a painted magenta cast on faces and invents strong
-        # colours in the background. The code and the picker stay, the section
-        # stays hidden until the result is clean enough to put in front of him.
-        grp_c = QGroupBox("تلوين صورة أبيض وأسود")
+        # Colourisation: DeOldify (Artistic, MIT), CPU, about 9 s per photo and 1.4 GB RAM.
+        grp_c = QGroupBox("تلوين صورة أبيض وأسود (Colourise)")
         grp_c.setVisible(COLOUR_ENABLED)
         gc = QGridLayout(grp_c)
-        self.btn_colour = QPushButton("تلوين الصورة…")
+        self.btn_colour = QPushButton("Colourise — تلوين الصورة…")
         self.btn_colour.setToolTip("5 درجات تلوين، تختار اللي يعجبك وتشوفه على الصورة")
         self.btn_colour.clicked.connect(lambda: self.pick_candidates("colour"))
         gc.addWidget(self.btn_colour, 0, 0, 1, 3)
@@ -849,7 +846,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 QMessageBox.warning(
                     self, "نموذج التلوين مش موجود",
-                    "ملف التلوين (colorization_eccv16.onnx) مش موجود جنب البرنامج، "
+                    "ملف التلوين (deoldify_artistic.onnx) مش موجود جنب البرنامج، "
                     "فمش هقدر ألوّن الصورة.")
                 return
             crops = [colouriser.colourise(base, a, warm)[y0:y1, x0:x1].copy()
