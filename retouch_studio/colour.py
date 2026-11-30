@@ -31,8 +31,14 @@ class Colouriser:
         self.sess = ort.InferenceSession(str(model_path), opts, providers=["CPUExecutionProvider"])
         self.input_name = self.sess.get_inputs()[0].name
 
-    def colourise(self, bgr: np.ndarray, strength: float = 1.0) -> np.ndarray:
-        """strength 0..1 blends the predicted colour with the original grey."""
+    def colourise(self, bgr: np.ndarray, strength: float = 1.0,
+                  warmth: float = 0.0) -> np.ndarray:
+        """Colour a black-and-white frame.
+
+        strength 0..1 blends the predicted colour back toward the original grey.
+        warmth -1..1 shifts the colour temperature: + is warmer (the model tends
+        to come out cool on faces), - is cooler. It moves b, and a little of a.
+        """
         if strength <= 0:
             return bgr
         h, w = bgr.shape[:2]
@@ -40,7 +46,12 @@ class Colouriser:
         L = lab[:, :, 0]
         Lr = cv2.resize(L, (256, 256)) - 50.0
         ab = self.sess.run(None, {self.input_name: Lr[None, None, :, :].astype(np.float32)})[0][0]
-        ab = cv2.resize(ab.transpose(1, 2, 0), (w, h)) * float(np.clip(strength, 0, 1))
+        ab = cv2.resize(ab.transpose(1, 2, 0), (w, h))
+        warm = float(np.clip(warmth, -1.0, 1.0))
+        if warm:
+            ab[..., 1] += warm * 14.0    # +b is yellow (warm), -b is blue (cool)
+            ab[..., 0] += warm * 3.0     # a little red rides along with the warmth
+        ab = ab * float(np.clip(strength, 0, 1))
         out = cv2.cvtColor(np.concatenate([L[:, :, None], ab], axis=2), cv2.COLOR_LAB2BGR)
         return np.clip(out * 255.0, 0, 255).astype(np.uint8)
 
