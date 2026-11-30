@@ -80,10 +80,16 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import traceback
     try:
         code = main()
+        with open(os.path.join(OUT, "result.txt"), "w", encoding="utf-8") as f:
+            f.write("exit=%s\n" % code)
     except Exception:
-        import traceback
-        traceback.print_exc()
+        tb = traceback.format_exc()
+        print(tb)
+        os.makedirs(OUT, exist_ok=True)
+        with open(os.path.join(OUT, "error.txt"), "w", encoding="utf-8") as f:
+            f.write(tb)
         code = 1
     raise SystemExit(code)
