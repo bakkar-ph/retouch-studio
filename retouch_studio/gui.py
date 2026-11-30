@@ -33,6 +33,7 @@ from .defects import (
 )
 from .chin import lift_fold
 from .clothes import smooth_clothes
+from .oldphoto import restore as restore_old
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIEW_LONG_SIDE = 2000
@@ -325,7 +326,12 @@ class Pipeline:
 
     def run_full(self, bgr, settings: Settings, reshape: ReshapeSettings,
                  upscale: int, upscale_model: str, progress=None,
-                 keep_loaded: bool = False, defects=None, clothes: float = 0.0) -> np.ndarray:
+                 keep_loaded: bool = False, defects=None, clothes: float = 0.0,
+                 old_photo: float = 0.0) -> np.ndarray:
+        if old_photo > 0:
+            if progress:
+                progress("ترميم الصورة القديمة")
+            bgr = restore_old(bgr, old_photo)
         out = self.engine.process(bgr, settings, progress=progress, keep_loaded=keep_loaded)
         self.last_skipped = list(self.engine.skipped)
         if (defects is not None and defects.active()) or clothes > 0:
@@ -364,6 +370,7 @@ class MainWindow(QMainWindow):
         self.out_dir = None
         self._syncing = False
         self.defect_choice = DefectChoice()
+        self.old_amount = 0.0
 
         root = QSplitter(Qt.Horizontal)
         self.setCentralWidget(root)
@@ -430,9 +437,13 @@ class MainWindow(QMainWindow):
         self.btn_chin = QPushButton("الذقن المزدوج…")
         self.btn_chin.setToolTip("5 درجات ترفع الطية تحت الدقن وتشيل ظلها")
         self.btn_chin.clicked.connect(lambda: self.pick_candidates("chin"))
+        self.btn_old = QPushButton("ترميم صورة قديمة…")
+        self.btn_old.setToolTip("بشيل الاصفرار والبهتان والتراب من الصور القديمة، 5 درجات")
+        self.btn_old.clicked.connect(lambda: self.pick_candidates("old"))
         gd.addWidget(self.btn_teeth, 0, 0)
         gd.addWidget(self.btn_eyes, 0, 1)
-        gd.addWidget(self.btn_chin, 1, 0, 1, 2)
+        gd.addWidget(self.btn_chin, 1, 0)
+        gd.addWidget(self.btn_old, 1, 1)
         self.lbl_defects = QLabel("الأسنان: بدون — العيون: بدون — الذقن: بدون")
         self.lbl_defects.setWordWrap(True)
         gd.addWidget(self.lbl_defects, 2, 0, 1, 2)
@@ -701,7 +712,8 @@ class MainWindow(QMainWindow):
         def fn(progress):
             out = self.pipe.run_full(src, settings, reshape, factor, model,
                                      progress=progress, defects=self.defect_choice,
-                                     clothes=self.sld_clothes.value() / 100.0)
+                                     clothes=self.sld_clothes.value() / 100.0,
+                                     old_photo=self.old_amount)
             save_image(dst, out, exif, as_jpg)
             return dst
 
@@ -769,27 +781,48 @@ class MainWindow(QMainWindow):
             return
 
         base = self.preview_bgr
-        x0, y0, x1, y1 = region_box(base, pts, kind)
+        if kind == "old":
+            y0, x0 = 0, 0
+            y1, x1 = base.shape[:2]
+        else:
+            x0, y0, x1, y1 = region_box(base, pts, kind)
         before = base[y0:y1, x0:x1].copy()
         amounts = candidate_amounts(5)
-        fix = {"teeth": whiten_teeth, "eyes": clear_eye_whites,
-               "chin": lift_fold}[kind]
-        crops = [fix(base, pts, a)[y0:y1, x0:x1].copy() for a in amounts]
+        if kind == "old":
+            crops = [restore_old(base, a)[y0:y1, x0:x1].copy() for a in amounts]
+        else:
+            fix = {"teeth": whiten_teeth, "eyes": clear_eye_whites,
+                   "chin": lift_fold}[kind]
+            crops = [fix(base, pts, a)[y0:y1, x0:x1].copy() for a in amounts]
         title = {"teeth": "تبييض الأسنان — اختار من 5",
                  "eyes": "تبييض العيون — اختار من 5",
-                 "chin": "الذقن المزدوج — اختار من 5"}[kind]
+                 "chin": "الذقن المزدوج — اختار من 5",
+                 "old": "ترميم صورة قديمة — اختار من 5"}[kind]
         dlg = CandidateDialog(title, before, crops, amounts, self)
         if dlg.exec() != QDialog.Accepted:
             self.status.setText("زي ما هي، مفيش تغيير")
             return
-        setattr(self.defect_choice, kind, dlg.chosen)
-        self._update_defect_label()
-        self._refresh_defect_preview(pts)
+        if kind == "old":
+            self.old_amount = dlg.chosen
+            self._refresh_old_preview()
+        else:
+            setattr(self.defect_choice, kind, dlg.chosen)
+            self._update_defect_label()
+            self._refresh_defect_preview(pts)
         if dlg.chosen <= 0:
             self.status.setText("اتشال التعديل، رجعنا لبدون")
         else:
             self.status.setText(
                 "دي معاينة العيوب بس — اضغط «معاينة» تشوف الصورة كاملة بكل الإعدادات")
+
+    def _refresh_old_preview(self):
+        """Show the picked restoration on the preview at once."""
+        if self.preview_bgr is None:
+            return
+        if self.old_amount <= 0:
+            self.view_after.set_image(self.preview_bgr)
+            return
+        self._show(restore_old(self.preview_bgr, self.old_amount), self.view_after)
 
     def _refresh_defect_preview(self, pts=None):
         """Show the picked fix on the preview at once, without the full pipeline."""
@@ -849,7 +882,8 @@ class MainWindow(QMainWindow):
         def fn(progress):
             return self.pipe.run_full(src, settings, reshape, factor, model,
                                       progress=progress, defects=self.defect_choice,
-                                      clothes=self.sld_clothes.value() / 100.0)
+                                      clothes=self.sld_clothes.value() / 100.0,
+                                      old_photo=self.old_amount)
 
         self.set_busy(True, msg)
         self.worker = Worker(fn)
@@ -951,7 +985,8 @@ class MainWindow(QMainWindow):
                     out = self.pipe.run_full(img, settings, reshape, factor, model,
                                              progress=progress, keep_loaded=True,
                                              defects=self.defect_choice,
-                                             clothes=self.sld_clothes.value() / 100.0)
+                                             clothes=self.sld_clothes.value() / 100.0,
+                                             old_photo=self.old_amount)
                     suffix = ".jpg" if as_jpg else ".png"
                     save_image(out_dir / (p.stem + suffix), out, exif, as_jpg)
                     done += 1
