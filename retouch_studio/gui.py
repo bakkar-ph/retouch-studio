@@ -34,6 +34,7 @@ from .defects import (
 from .chin import lift_fold
 from .clothes import smooth_clothes
 from .oldphoto import restore as restore_old
+from .colour import Colouriser
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIEW_LONG_SIDE = 2000
@@ -295,6 +296,7 @@ class Pipeline:
         self._engine = None
         self._warper = None
         self._upscalers = {}
+        self._colouriser = None
         self.last_skipped: list[str] = []
 
     @property
@@ -315,6 +317,12 @@ class Pipeline:
             self._upscalers[model] = Upscaler(self.model_dir / fname)
         return self._upscalers[model]
 
+    @property
+    def colouriser(self) -> Colouriser:
+        if self._colouriser is None:
+            self._colouriser = Colouriser(self.model_dir / "colorization_eccv16.onnx")
+        return self._colouriser
+
     def release_all(self):
         if self._engine is not None:
             self._engine.release_all()
@@ -327,11 +335,16 @@ class Pipeline:
     def run_full(self, bgr, settings: Settings, reshape: ReshapeSettings,
                  upscale: int, upscale_model: str, progress=None,
                  keep_loaded: bool = False, defects=None, clothes: float = 0.0,
-                 old_photo: float = 0.0) -> np.ndarray:
+                 old_photo: float = 0.0, colour: float = 0.0,
+                 colour_warmth: float = 0.0) -> np.ndarray:
         if old_photo > 0:
             if progress:
                 progress("ترميم الصورة القديمة")
             bgr = restore_old(bgr, old_photo)
+        if colour > 0:
+            if progress:
+                progress("تلوين الصورة")
+            bgr = self.colouriser.colourise(bgr, colour, colour_warmth)
         out = self.engine.process(bgr, settings, progress=progress, keep_loaded=keep_loaded)
         self.last_skipped = list(self.engine.skipped)
         if (defects is not None and defects.active()) or clothes > 0:
@@ -371,6 +384,7 @@ class MainWindow(QMainWindow):
         self._syncing = False
         self.defect_choice = DefectChoice()
         self.old_amount = 0.0
+        self.colour_amount = 0.0
 
         root = QSplitter(Qt.Horizontal)
         self.setCentralWidget(root)
@@ -448,6 +462,22 @@ class MainWindow(QMainWindow):
         self.lbl_defects.setWordWrap(True)
         gd.addWidget(self.lbl_defects, 2, 0, 1, 2)
         iv.addWidget(grp_d)
+
+        grp_c = QGroupBox("تلوين صورة أبيض وأسود")
+        gc = QGridLayout(grp_c)
+        self.btn_colour = QPushButton("تلوين الصورة…")
+        self.btn_colour.setToolTip("5 درجات تلوين، تختار اللي يعجبك وتشوفه على الصورة")
+        self.btn_colour.clicked.connect(lambda: self.pick_candidates("colour"))
+        gc.addWidget(self.btn_colour, 0, 0, 1, 3)
+        self.sld_colour = self._slider(gc, 1, "قوة اللون", 0, 100, 0)
+        self.sld_colour.setToolTip("صفر = بدون تلوين، 100 = اللون الكامل اللي اختارته")
+        self.sld_warm = self._slider(gc, 2, "دفء اللون", -100, 100, 40)
+        self.sld_warm.setToolTip(
+            "بيعدّل درجة حرارة اللون: موجب = أدفأ (بشرة طبيعية)، سالب = أبرد. "
+            "بيتطبّق على الصورة على طول من غير ما تعيد التلوين")
+        self.sld_colour.valueChanged.connect(self._colour_slider_moved)
+        self.sld_warm.valueChanged.connect(self._colour_slider_moved)
+        iv.addWidget(grp_c)
 
         grp2 = QGroupBox("إعادة التشكيل (صفر = بدون تغيير)")
         g2 = QGridLayout(grp2)
@@ -713,7 +743,9 @@ class MainWindow(QMainWindow):
             out = self.pipe.run_full(src, settings, reshape, factor, model,
                                      progress=progress, defects=self.defect_choice,
                                      clothes=self.sld_clothes.value() / 100.0,
-                                     old_photo=self.old_amount)
+                                     old_photo=self.old_amount,
+                                     colour=self.colour_amount,
+                                     colour_warmth=self.sld_warm.value() / 100.0)
             save_image(dst, out, exif, as_jpg)
             return dst
 
@@ -781,14 +813,26 @@ class MainWindow(QMainWindow):
             return
 
         base = self.preview_bgr
-        if kind == "old":
+        if kind in ("old", "colour"):
             y0, x0 = 0, 0
             y1, x1 = base.shape[:2]
         else:
             x0, y0, x1, y1 = region_box(base, pts, kind)
         before = base[y0:y1, x0:x1].copy()
         amounts = candidate_amounts(5)
-        if kind == "old":
+        if kind == "colour":
+            warm = self.sld_warm.value() / 100.0
+            try:
+                colouriser = self.pipe.colouriser
+            except Exception:
+                QMessageBox.warning(
+                    self, "نموذج التلوين مش موجود",
+                    "ملف التلوين (colorization_eccv16.onnx) مش موجود جنب البرنامج، "
+                    "فمش هقدر ألوّن الصورة.")
+                return
+            crops = [colouriser.colourise(base, a, warm)[y0:y1, x0:x1].copy()
+                     for a in amounts]
+        elif kind == "old":
             crops = [restore_old(base, a)[y0:y1, x0:x1].copy() for a in amounts]
         else:
             fix = {"teeth": whiten_teeth, "eyes": clear_eye_whites,
@@ -797,12 +841,19 @@ class MainWindow(QMainWindow):
         title = {"teeth": "تبييض الأسنان — اختار من 5",
                  "eyes": "تبييض العيون — اختار من 5",
                  "chin": "الذقن المزدوج — اختار من 5",
-                 "old": "ترميم صورة قديمة — اختار من 5"}[kind]
+                 "old": "ترميم صورة قديمة — اختار من 5",
+                 "colour": "تلوين صورة أبيض وأسود — اختار من 5"}[kind]
         dlg = CandidateDialog(title, before, crops, amounts, self)
         if dlg.exec() != QDialog.Accepted:
             self.status.setText("زي ما هي، مفيش تغيير")
             return
-        if kind == "old":
+        if kind == "colour":
+            self.colour_amount = dlg.chosen
+            self._syncing = True
+            self.sld_colour.setValue(int(round(dlg.chosen * 100)))
+            self._syncing = False
+            self._refresh_colour_preview()
+        elif kind == "old":
             self.old_amount = dlg.chosen
             self._refresh_old_preview()
         else:
@@ -814,6 +865,31 @@ class MainWindow(QMainWindow):
         else:
             self.status.setText(
                 "دي معاينة العيوب بس — اضغط «معاينة» تشوف الصورة كاملة بكل الإعدادات")
+
+    def _colour_slider_moved(self, _value=None):
+        """A colour slider moved: retint the preview without re-running the pipeline."""
+        if self._syncing:
+            return
+        self.colour_amount = self.sld_colour.value() / 100.0
+        self._refresh_colour_preview()
+
+    def _refresh_colour_preview(self):
+        """Show the picked tint at once, so the sliders feel live."""
+        if self.preview_bgr is None:
+            return
+        if self.colour_amount <= 0:
+            self.view_after.set_image(self.preview_bgr)
+            self.status.setText("التلوين متوقف، الصورة زي ما هي")
+            return
+        try:
+            out = self.pipe.colouriser.colourise(
+                self.preview_bgr, self.colour_amount, self.sld_warm.value() / 100.0)
+        except Exception:
+            self.status.setText("نموذج التلوين مش موجود")
+            return
+        self._show(out, self.view_after)
+        self.status.setText(
+            "دي معاينة التلوين بس — اضغط «معاينة» تشوف الصورة كاملة بكل الإعدادات")
 
     def _refresh_old_preview(self):
         """Show the picked restoration on the preview at once."""
@@ -883,7 +959,9 @@ class MainWindow(QMainWindow):
             return self.pipe.run_full(src, settings, reshape, factor, model,
                                       progress=progress, defects=self.defect_choice,
                                       clothes=self.sld_clothes.value() / 100.0,
-                                      old_photo=self.old_amount)
+                                      old_photo=self.old_amount,
+                                      colour=self.colour_amount,
+                                      colour_warmth=self.sld_warm.value() / 100.0)
 
         self.set_busy(True, msg)
         self.worker = Worker(fn)
@@ -986,7 +1064,9 @@ class MainWindow(QMainWindow):
                                              progress=progress, keep_loaded=True,
                                              defects=self.defect_choice,
                                              clothes=self.sld_clothes.value() / 100.0,
-                                             old_photo=self.old_amount)
+                                             old_photo=self.old_amount,
+                                             colour=self.colour_amount,
+                                             colour_warmth=self.sld_warm.value() / 100.0)
                     suffix = ".jpg" if as_jpg else ".png"
                     save_image(out_dir / (p.stem + suffix), out, exif, as_jpg)
                     done += 1
