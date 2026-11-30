@@ -103,6 +103,12 @@ def _selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv:
         return _selftest()
+    if "--selftest-gui" in sys.argv:
+        # Window-only check: builds the real window and proves zoom/pan stay in
+        # sync, without loading the models the full --selftest does.
+        from retouch_studio.cli import selftest_gui
+
+        return selftest_gui()
     from retouch_studio.gui import main as gui_main
 
     gui_main()

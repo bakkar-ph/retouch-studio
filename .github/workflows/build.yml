@@ -46,7 +46,8 @@ jobs:
         shell: pwsh
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
-          $p = Start-Process -FilePath "dist\RetouchStudio\RetouchStudio.exe" -ArgumentList "--selftest-gui" -Wait -PassThru
+          $p = Start-Process -FilePath "dist\RetouchStudio\RetouchStudio.exe" -ArgumentList "--selftest-gui" -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "Packaged app hung building its window" }
           if ($p.ExitCode -ne 0) { throw "Packaged app could not build its window (exit $($p.ExitCode))" }
 
       - name: Install NSIS
