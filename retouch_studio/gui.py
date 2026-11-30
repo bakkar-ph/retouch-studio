@@ -31,6 +31,7 @@ from .defects import (
     DefectChoice, apply as apply_defects, candidate_amounts, region_box,
     pick_main_face, whiten_teeth, clear_eye_whites,
 )
+from .chin import lift_fold
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIEW_LONG_SIDE = 2000
@@ -420,11 +421,15 @@ class MainWindow(QMainWindow):
         self.btn_eyes = QPushButton("تبييض العيون…")
         self.btn_eyes.setToolTip("5 درجات لتصفية بياض العين، تختار اللي يعجبك")
         self.btn_eyes.clicked.connect(lambda: self.pick_candidates("eyes"))
+        self.btn_chin = QPushButton("الذقن المزدوج…")
+        self.btn_chin.setToolTip("5 درجات ترفع الطية تحت الدقن وتشيل ظلها")
+        self.btn_chin.clicked.connect(lambda: self.pick_candidates("chin"))
         gd.addWidget(self.btn_teeth, 0, 0)
         gd.addWidget(self.btn_eyes, 0, 1)
-        self.lbl_defects = QLabel("الأسنان: بدون — العيون: بدون")
+        gd.addWidget(self.btn_chin, 1, 0, 1, 2)
+        self.lbl_defects = QLabel("الأسنان: بدون — العيون: بدون — الذقن: بدون")
         self.lbl_defects.setWordWrap(True)
-        gd.addWidget(self.lbl_defects, 1, 0, 1, 2)
+        gd.addWidget(self.lbl_defects, 2, 0, 1, 2)
         iv.addWidget(grp_d)
 
         grp2 = QGroupBox("إعادة التشكيل (صفر = بدون تغيير)")
@@ -733,7 +738,8 @@ class MainWindow(QMainWindow):
             return "بدون" if v <= 0 else f"{int(round(v * 5))}/5"
 
         self.lbl_defects.setText(
-            f"الأسنان: {fmt(self.defect_choice.teeth)} — العيون: {fmt(self.defect_choice.eyes)}")
+            f"الأسنان: {fmt(self.defect_choice.teeth)} — العيون: {fmt(self.defect_choice.eyes)}"
+            f" — الذقن: {fmt(self.defect_choice.chin)}")
 
     def pick_candidates(self, kind: str):
         """Run the five strengths, show them as crops, keep the one he picks."""
@@ -759,10 +765,12 @@ class MainWindow(QMainWindow):
         x0, y0, x1, y1 = region_box(base, pts, kind)
         before = base[y0:y1, x0:x1].copy()
         amounts = candidate_amounts(5)
-        fix = whiten_teeth if kind == "teeth" else clear_eye_whites
+        fix = {"teeth": whiten_teeth, "eyes": clear_eye_whites,
+               "chin": lift_fold}[kind]
         crops = [fix(base, pts, a)[y0:y1, x0:x1].copy() for a in amounts]
-        title = ("تبييض الأسنان — اختار من 5" if kind == "teeth"
-                 else "تبييض العيون — اختار من 5")
+        title = {"teeth": "تبييض الأسنان — اختار من 5",
+                 "eyes": "تبييض العيون — اختار من 5",
+                 "chin": "الذقن المزدوج — اختار من 5"}[kind]
         dlg = CandidateDialog(title, before, crops, amounts, self)
         if dlg.exec() != QDialog.Accepted:
             self.status.setText("زي ما هي، مفيش تغيير")

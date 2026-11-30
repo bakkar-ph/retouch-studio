@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import cv2
+import numpy as np  # noqa: F401  (kept for the mask helpers below)
 import numpy as np
 
 INNER_LIP_UPPER = [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308]
@@ -145,6 +146,8 @@ def candidate_amounts(n: int = 5, top: float = 1.0):
 
 MOUTH_BOX = INNER_LIP_UPPER + INNER_LIP_LOWER
 EYES_BOX = LEFT_EYE + RIGHT_EYE
+JAW_BOX = [234, 132, 172, 136, 150, 149, 176, 148, 377, 400, 378, 379, 365,
+           397, 288, 361, 323, 454, 152]
 
 
 @dataclass
@@ -153,9 +156,10 @@ class DefectChoice:
 
     teeth: float = 0.0
     eyes: float = 0.0
+    chin: float = 0.0
 
     def active(self) -> bool:
-        return self.teeth > 0 or self.eyes > 0
+        return self.teeth > 0 or self.eyes > 0 or self.chin > 0
 
 
 def pick_main_face(faces):
@@ -175,7 +179,20 @@ def region_box(bgr, pts, kind: str, pad: float = 0.9):
     The box is widened to a usable aspect so the five candidates are judged on
     a readable crop, not a 20-pixel strip.
     """
-    idx = MOUTH_BOX if kind == "teeth" else EYES_BOX
+    H, W = bgr.shape[:2]
+    if kind == "chin":
+        # the fold lives under the chin: a window from just above the jaw line
+        # down into the neck, as wide as the jaw
+        chin = pts[152]
+        face_w = abs(float(pts[454][0] - pts[234][0]))
+        face_h = float(np.linalg.norm(pts[10] - pts[152])) + 1e-6
+        half_w = face_w * 0.42
+        top = chin[1] - face_h * 0.18
+        bottom = chin[1] + face_h * 0.45
+        return (max(0, int(chin[0] - half_w)), max(0, int(top)),
+                min(W, int(chin[0] + half_w)), min(H, int(bottom)))
+
+    idx = {"teeth": MOUTH_BOX, "eyes": EYES_BOX}[kind]
     p = pts[idx]
     x0, y0 = p.min(axis=0)
     x1, y1 = p.max(axis=0)
@@ -197,4 +214,7 @@ def apply(bgr, pts, choice: "DefectChoice"):
         out = whiten_teeth(out, pts, choice.teeth)
     if choice.eyes > 0:
         out = clear_eye_whites(out, pts, choice.eyes)
+    if choice.chin > 0:
+        from .chin import lift_fold
+        out = lift_fold(out, pts, choice.chin)
     return out

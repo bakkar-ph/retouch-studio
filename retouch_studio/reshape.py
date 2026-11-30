@@ -138,8 +138,11 @@ class FaceWarper:
         rect = (0, 0, w, h)
         border = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1],
                            [w // 2, 0], [w // 2, h - 1], [0, h // 2], [w - 1, h // 2]], dtype=np.float32)
-        all_src = np.vstack([src_pts, border])
-        all_dst = np.vstack([dst_pts, border])
+        # a landmark can sit exactly on, or just past, the frame edge; Subdiv2D
+        # refuses those, so clamp everything into the rect first
+        limit_hi = np.array([w - 1, h - 1], dtype=np.float32)
+        all_src = np.clip(np.vstack([src_pts, border]), 0.0, limit_hi)
+        all_dst = np.clip(np.vstack([dst_pts, border]), 0.0, limit_hi)
 
         subdiv = cv2.Subdiv2D(rect)
         for p in all_src:
