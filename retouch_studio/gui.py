@@ -12,13 +12,14 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal, QSettings
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import Qt, QThread, Signal, QSettings, QRectF
+from PySide6.QtGui import QImage, QPixmap, QColor, QPainter
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QSlider, QListWidget, QFileDialog, QProgressBar,
     QComboBox, QButtonGroup, QGroupBox, QMessageBox, QCheckBox, QSplitter,
-    QScrollArea, QFrame, QSizePolicy,
+    QScrollArea, QFrame, QSizePolicy, QGraphicsView, QGraphicsScene,
+    QGraphicsPixmapItem,
 )
 from PIL import Image, ImageOps
 
@@ -27,7 +28,7 @@ from .reshape import FaceWarper, ReshapeSettings
 from .upscale import Upscaler
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
-PREVIEW_LONG_SIDE = 1200
+PREVIEW_LONG_SIDE = 2000
 UPSCALE_PREVIEW_CROP = 280  # upscale preview shows a 100% crop, not the whole frame
 
 
@@ -75,6 +76,77 @@ def save_image(path: Path, bgr: np.ndarray, exif_bytes, as_jpg: bool) -> None:
         im.save(path, exif=exif_bytes or b"")
     except Exception:
         im.save(path)
+
+
+class ImageView(QGraphicsView):
+    """One side of the before/after pair, with wheel zoom and drag-to-pan.
+
+    Zoom and pan are mirrored to the twin view, so both show the same region
+    at the same scale and the difference is visible at pixel level.
+    """
+
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+        self._item = QGraphicsPixmapItem()
+        self._item.setTransformationMode(Qt.FastTransformation)
+        self._scene.addItem(self._item)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        self.setAlignment(Qt.AlignCenter)
+        self.setBackgroundBrush(QColor("#222222"))
+        self.setFrameShape(QFrame.NoFrame)
+        self.setMinimumSize(200, 200)
+        for bar in (self.horizontalScrollBar(), self.verticalScrollBar()):
+            bar.valueChanged.connect(self.changed)
+
+    def has_image(self) -> bool:
+        return not self._item.pixmap().isNull()
+
+    def image_size(self):
+        return self._item.pixmap().size()
+
+    def set_image(self, bgr: np.ndarray):
+        pm = bgr_to_qpixmap(bgr)
+        self._item.setPixmap(pm)
+        self._scene.setSceneRect(QRectF(pm.rect()))
+        self.fit()
+
+    def clear_image(self):
+        self._item.setPixmap(QPixmap())
+        self.resetTransform()
+
+    def fit(self):
+        if not self.has_image():
+            return
+        self.resetTransform()
+        self.fitInView(self._item, Qt.KeepAspectRatio)
+        self.changed.emit()
+
+    def actual_size(self):
+        """1 image pixel = 1 screen pixel."""
+        if not self.has_image():
+            return
+        self.resetTransform()
+        self.changed.emit()
+
+    def wheelEvent(self, event):
+        if not self.has_image():
+            return
+        step = 1.25 if event.angleDelta().y() > 0 else 1 / 1.25
+        self.scale(step, step)
+        self.changed.emit()
+        event.accept()
+
+    def apply_from(self, other: "ImageView"):
+        self.setTransform(other.transform())
+        self.horizontalScrollBar().setValue(other.horizontalScrollBar().value())
+        self.verticalScrollBar().setValue(other.verticalScrollBar().value())
 
 
 def friendly_error(tb: str) -> str:
@@ -175,6 +247,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.current_exif = None
         self.out_dir = None
+        self._syncing = False
 
         root = QSplitter(Qt.Horizontal)
         self.setCentralWidget(root)
@@ -290,14 +363,32 @@ class MainWindow(QMainWindow):
         self.listw.currentRowChanged.connect(self.load_current)
         self.listw.setMaximumHeight(150)
         rv.addWidget(self.listw)
+        zoom_row = QHBoxLayout()
+        self.btn_fit = QPushButton("ملاءمة")
+        self.btn_fit.clicked.connect(self.fit_views)
+        self.btn_100 = QPushButton("100%")
+        self.btn_100.clicked.connect(self.actual_size_views)
+        self.lbl_zoom = QLabel("عجلة الماوس للتقريب، واسحب بالماوس للتحريك")
+        self.lbl_zoom.setStyleSheet("color: #666;")
+        zoom_row.addWidget(self.btn_fit)
+        zoom_row.addWidget(self.btn_100)
+        zoom_row.addWidget(self.lbl_zoom, 1)
+        rv.addLayout(zoom_row)
+
         prev_row = QHBoxLayout()
-        self.lbl_before = QLabel("قبل")
-        self.lbl_after = QLabel("بعد")
-        for lbl in (self.lbl_before, self.lbl_after):
-            lbl.setAlignment(Qt.AlignCenter)
-            lbl.setMinimumSize(240, 240)
-            lbl.setStyleSheet("background: #222; color: #888;")
-            prev_row.addWidget(lbl)
+        self.view_before = ImageView()
+        self.view_after = ImageView()
+        for title, view in (("قبل", self.view_before), ("بعد", self.view_after)):
+            col = QVBoxLayout()
+            head = QLabel(title)
+            head.setAlignment(Qt.AlignCenter)
+            col.addWidget(head)
+            col.addWidget(view, 1)
+            prev_row.addLayout(col, 1)
+        self.view_before.changed.connect(
+            lambda: self._sync_views(self.view_before, self.view_after))
+        self.view_after.changed.connect(
+            lambda: self._sync_views(self.view_after, self.view_before))
         rv.addLayout(prev_row, 1)
 
         root.addWidget(controls)
@@ -361,13 +452,31 @@ class MainWindow(QMainWindow):
         if msg:
             self.status.setText(msg)
 
-    def _show(self, bgr, label: QLabel):
+    def _show(self, bgr, view: ImageView):
         if bgr is None:
             return
-        h, w = bgr.shape[:2]
-        scale = min(1.0, 720 / max(h, w))
-        disp = cv2.resize(bgr, (int(w * scale), int(h * scale))) if scale < 1 else bgr
-        label.setPixmap(bgr_to_qpixmap(disp))
+        view.set_image(bgr)
+
+    def _sync_views(self, src: ImageView, dst: ImageView):
+        if self._syncing or not src.has_image() or not dst.has_image():
+            return
+        if src.image_size() != dst.image_size():
+            return  # e.g. the upscale crop preview: sizes differ, do not force
+        self._syncing = True
+        try:
+            dst.apply_from(src)
+        finally:
+            self._syncing = False
+
+    def fit_views(self):
+        self.view_before.fit()
+        self.view_after.fit()
+        self._sync_views(self.view_before, self.view_after)
+
+    def actual_size_views(self):
+        self.view_before.actual_size()
+        self.view_after.actual_size()
+        self._sync_views(self.view_before, self.view_after)
 
     # ---- actions ------------------------------------------------------------
 
@@ -395,8 +504,8 @@ class MainWindow(QMainWindow):
         h, w = img.shape[:2]
         scale = min(1.0, PREVIEW_LONG_SIDE / max(h, w))
         self.preview_bgr = cv2.resize(img, (int(w * scale), int(h * scale))) if scale < 1 else img.copy()
-        self._show(self.preview_bgr, self.lbl_before)
-        self.lbl_after.setText("بعد")
+        self._show(self.preview_bgr, self.view_before)
+        self.view_after.clear_image()
 
     def open_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -476,7 +585,8 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def _preview_done(self, out):
-        self._show(out, self.lbl_after)
+        self._show(out, self.view_after)
+        self._sync_views(self.view_before, self.view_after)
         self.set_busy(False, "المعاينة جاهزة")
         self._warn_skipped()
 
