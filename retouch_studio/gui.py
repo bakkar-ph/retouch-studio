@@ -849,7 +849,7 @@ class MainWindow(QMainWindow):
                     "ملف التلوين (deoldify_artistic.onnx) مش موجود جنب البرنامج، "
                     "فمش هقدر ألوّن الصورة.")
                 return
-            crops = [colouriser.colourise(base, a, warm)[y0:y1, x0:x1].copy()
+            crops = [self._colour_call(base, a, warm)[y0:y1, x0:x1].copy()
                      for a in amounts]
         elif kind == "teeth_restore":
             crops = [reconstruct_teeth(base, pts, a)[y0:y1, x0:x1].copy()
@@ -915,6 +915,20 @@ class MainWindow(QMainWindow):
         self.colour_amount = self.sld_colour.value() / 100.0
         self._refresh_colour_preview()
 
+    def _colour_call(self, bgr, amount, warm):
+        """Run the colouriser; the first call per photo takes about 9 s on CPU, so say so."""
+        col = self.pipe.colouriser
+        first = col._key is None or col._key[0] != bgr.shape
+        if first:
+            self.status.setText("جاري التلوين… (حوالي 10 ثواني، استنى شوية)")
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            QApplication.processEvents()
+        try:
+            return col.colourise(bgr, amount, warm)
+        finally:
+            if first:
+                QApplication.restoreOverrideCursor()
+
     def _refresh_colour_preview(self):
         """Show the picked tint at once, so the sliders feel live."""
         if self.preview_bgr is None:
@@ -924,7 +938,7 @@ class MainWindow(QMainWindow):
             self.status.setText("التلوين متوقف، الصورة زي ما هي")
             return
         try:
-            out = self.pipe.colouriser.colourise(
+            out = self._colour_call(
                 self.preview_bgr, self.colour_amount, self.sld_warm.value() / 100.0)
         except Exception:
             self.status.setText("نموذج التلوين مش موجود")
