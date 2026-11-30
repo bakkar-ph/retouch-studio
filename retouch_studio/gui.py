@@ -433,6 +433,8 @@ class MainWindow(QMainWindow):
         self.sld_eyes = self._slider(g2, 1, "العيون", -100, 100, 0)
         self.sld_chin = self._slider(g2, 2, "الذقن", -100, 100, 0)
         self.sld_ears = self._slider(g2, 3, "الأذن", -100, 100, 0)
+        self.sld_nose = self._slider(g2, 4, "عرض الأنف", -100, 100, 0)
+        self.sld_nose.setToolTip("سالب = أنف أضيق، موجب = أعرض. التغيير بيتوزع على فتحتي الأنف والطرف.")
         iv.addWidget(grp2)
 
         grp3 = QGroupBox("تكبير بالذكاء الاصطناعي")
@@ -567,7 +569,8 @@ class MainWindow(QMainWindow):
     def reshape(self) -> ReshapeSettings:
         return ReshapeSettings(
             forehead=self.sld_forehead.value(), eyes=self.sld_eyes.value(),
-            chin=self.sld_chin.value(), ears=self.sld_ears.value())
+            chin=self.sld_chin.value(), ears=self.sld_ears.value(),
+            nose=self.sld_nose.value())
 
     def upscale_cfg(self):
         factor = [1, 2, 4, 8][self.cmb_factor.currentIndex()]

@@ -24,6 +24,9 @@ JAW = [172, 136, 150, 149, 176, 148, 377, 400, 378, 379, 365]
 LEFT_EAR = [234, 93, 132, 58, 172]
 RIGHT_EAR = [454, 323, 361, 288, 397]
 FOREHEAD_TOP = [10, 151, 9]
+NOSE_ALAE = [129, 358, 203, 423]   # nostril wings, left and right
+NOSE_WINGS = [98, 327, 48, 278, 219, 439]  # where the wing meets the cheek
+NOSE_TIP = [4, 1, 2]
 
 
 @dataclass
@@ -32,9 +35,11 @@ class ReshapeSettings:
     eyes: int = 0       # + enlarges, - narrows
     chin: int = 0       # + lengthens, - shortens
     ears: int = 0       # + wider, - narrower
+    nose: int = 0       # + wider, - narrower
 
     def active(self) -> bool:
-        return any(v != 0 for v in (self.forehead, self.eyes, self.chin, self.ears))
+        return any(v != 0 for v in (self.forehead, self.eyes, self.chin, self.ears,
+                                    self.nose))
 
 
 class FaceWarper:
@@ -61,12 +66,14 @@ class FaceWarper:
         """Sparse anchor displacements, diffused over all mesh points with a
         Gaussian falloff so the field stays smooth and never folds triangles."""
         face_h = float(np.linalg.norm(pts[10] - pts[152])) + 1e-6
-        anchors, deltas = [], []
+        anchors, deltas, sigmas = [], [], []
+        default_sigma = 0.35 * face_h
 
-        def add(indices, delta):
+        def add(indices, delta, sigma=None):
             for idx in indices:
                 anchors.append(pts[idx])
                 deltas.append(delta(pts[idx]) if callable(delta) else np.asarray(delta, dtype=np.float32))
+                sigmas.append(default_sigma if sigma is None else sigma)
 
         if s.forehead:
             dy = (s.forehead / 100.0) * 0.06 * face_h  # + moves brows down (longer forehead)
@@ -85,6 +92,26 @@ class FaceWarper:
             add(CHIN_TIP, (0.0, dy))
             add(JAW, (0.0, dy * 0.45))
 
+        if s.nose:
+            # the nose axis is the midpoint between the two nostril wings; both
+            # wings move along it, and the tip follows at a third of the amount
+            # so the nose keeps its proportions instead of looking pinched
+            cx = float((pts[NOSE_ALAE[0]][0] + pts[NOSE_ALAE[1]][0]) / 2.0)
+            # the displacement field is a weighted average over nearby landmarks, which
+            # dilutes an anchor to roughly a fifth of its own delta; 1.0 here lands
+            # at about a 20% narrower (or wider) nose at the ends of the slider
+            k = (s.nose / 100.0) * 1.0
+            # a tight falloff: the nose moves, the eyes and cheeks stay put
+            local = 0.085 * face_h
+            for idx in NOSE_ALAE + NOSE_WINGS:
+                add([idx], np.array([(pts[idx][0] - cx) * k, 0.0], dtype=np.float32), local)
+            for idx in NOSE_TIP:
+                add([idx], np.array([(pts[idx][0] - cx) * k * 0.33, 0.0], dtype=np.float32), local)
+            # pin the eye corners and the cheeks so the big triangles that span
+            # from the nose outward cannot drag the eyes along with it
+            for idx in (33, 133, 362, 263, 50, 280, 116, 345):
+                add([idx], np.array([0.0, 0.0], dtype=np.float32), local)
+
         if s.ears:
             k = (s.ears / 100.0) * 0.12
             for group in (LEFT_EAR, RIGHT_EAR):
@@ -99,9 +126,9 @@ class FaceWarper:
 
         anchors = np.asarray(anchors, dtype=np.float32)      # (A,2)
         deltas = np.asarray(deltas, dtype=np.float32)        # (A,2)
-        sigma = 0.35 * face_h
+        sig = np.asarray(sigmas, dtype=np.float32)           # (A,)
         d2 = ((pts[:, None, :] - anchors[None, :, :]) ** 2).sum(-1)   # (N,A)
-        w = np.exp(-d2 / (2 * sigma * sigma))
+        w = np.exp(-d2 / (2 * sig[None, :] * sig[None, :]))
         wsum = w.sum(1, keepdims=True)
         return (w @ deltas) / np.maximum(wsum, 1e-6) * (wsum / (wsum + 0.05))
 
