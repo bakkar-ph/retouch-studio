@@ -57,6 +57,12 @@ class Settings:
     skin_texture: float = 0.30  # 0..1 pore/texture restoration (0 = off)
 
 
+
+# MediaPipe face-oval contour (Apache-2.0 model, already shipped for reshape).
+FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365,
+             379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93,
+             234, 127, 162, 21, 54, 103, 67, 109]
+
 class Engine:
     def __init__(self, model_dir: os.PathLike | str, providers=None):
         self.model_dir = Path(model_dir)
@@ -68,6 +74,7 @@ class Engine:
         self.skin_mask_model: Optional[OrtModel] = None
         self.skipped: list[str] = []  # stages skipped because a model would not load
         self._helper = self._make_helper()
+        self._landmarker = None
 
     # ---- model lifecycle ---------------------------------------------------
 
@@ -150,6 +157,57 @@ class Engine:
         self._sync_helper()
         faces = [d.as_dict() for d in self._helper._detect_faces(rgb)]
         return self._pad_boxes(get_crop_bbox(faces, min_score=0.5), rgb)
+
+    def _landmarks(self, rgb: np.ndarray):
+        """Face landmarks from the model the app already ships for reshape."""
+        if self._landmarker is None:
+            from .reshape import FaceWarper
+            self._landmarker = FaceWarper(self.model_dir / "face_landmarker.task")
+        return self._landmarker.landmarks(rgb)
+
+    @staticmethod
+    def _face_region(shape, pts) -> np.ndarray:
+        """Skin area of one face: the oval minus lips and eyes.
+
+        Landmarks are a parsing layer we already have, under a permissive
+        licence, instead of a segmentation net trained on a research-only
+        dataset. The oval reaches the chin, jaw and the top of the neck, which
+        the detector crop does not.
+        """
+        h, w = shape[:2]
+        m = np.zeros((h, w), dtype=np.float32)
+        cv2.fillPoly(m, [np.round(pts[FACE_OVAL]).astype(np.int32)], 1.0)
+        def cut(cx, cy, ax, ay):
+            cv2.ellipse(m, (int(cx), int(cy)), (max(2, int(ax)), max(2, int(ay))), 0, 0, 360, 0.0, -1)
+        lips_c = (pts[13] + pts[14]) * 0.5
+        cut(lips_c[0], lips_c[1],
+            float(np.linalg.norm(pts[61] - pts[291])) * 0.60,
+            float(np.linalg.norm(pts[13] - pts[14])) * 2.0 + 4)
+        for a, b in ((33, 133), (362, 263)):
+            c = (pts[a] + pts[b]) * 0.5
+            r = float(np.linalg.norm(pts[a] - pts[b])) * 0.45
+            cut(c[0], c[1], r, r * 0.80)
+        return cv2.GaussianBlur(m, (0, 0), 3)
+
+    def _skin_mask_with_landmarks(self, rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        try:
+            sets = self._landmarks(rgb)
+        except Exception:
+            return mask
+        if not sets:
+            return mask
+        bgr = rgb[:, :, ::-1]
+        ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb).astype(np.int16)
+        cr, cb = ycc[..., 1], ycc[..., 2]
+        skin = ((cr > 133) & (cr < 180) & (cb > 77) & (cb < 127)).astype(np.float32)
+        grey = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        hair = np.clip(np.abs(grey - cv2.GaussianBlur(grey, (0, 0), 2.0)) / 16.0, 0.0, 1.0)
+        soft = cv2.GaussianBlur(skin * (1.0 - hair), (0, 0), 2.0)
+        out = mask.copy()
+        for pts in sets:
+            region = self._face_region(mask.shape, pts)
+            out = np.maximum(out, region * soft * 0.95)
+        return out
 
     @staticmethod
     def _widen_lower_face(mask: np.ndarray, bgr: np.ndarray, boxes) -> np.ndarray:
@@ -388,10 +446,11 @@ class Engine:
             try:
                 for i, (rgb, bgr_out) in enumerate(zip(rgbs, outs)):
                     mask = self._skin_mask(rgb)
-                    face_boxes = rois_per_image[i] and [tblr for _, tblr in rois_per_image[i]]
+                    mask = self._skin_mask_with_landmarks(rgb, mask)
+                    face_boxes = [tblr for _, tblr in rois_per_image[i]]
                     mask = self._widen_lower_face(
                         mask, rgb[:, :, ::-1],
-                        [(l, t, r, b) for (t, b, l, r) in (face_boxes or [])])
+                        [(l, t, r, b) for (t, b, l, r) in face_boxes])
                     if s.dnb > 0.01:
                         bgr_out = self._dnb(bgr_out, mask, s.dnb)
                     if s.skin_tone > 0.01:
