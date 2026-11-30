@@ -21,6 +21,7 @@ jobs:
       - name: Capture the upscale preview window
         env:
           QT_QPA_PLATFORM: windows
+          PYTHONIOENCODING: utf-8
         run: python tests/gui_upscale_shot.py
       - uses: actions/upload-artifact@v4
         if: always()

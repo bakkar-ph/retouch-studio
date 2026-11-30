@@ -15,8 +15,22 @@ import cv2
 import numpy as np
 from PySide6.QtWidgets import QApplication, QFileDialog
 
+# the runner's console is cp1252; the app's own strings are Arabic
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+from PySide6.QtWidgets import QMessageBox
+
 import retouch_studio.gui as G
-from retouch_studio.gui import MainWindow
+from retouch_studio.gui import CandidateDialog, MainWindow
+from retouch_studio.defects import candidate_amounts
+
+# a headless run must never wait on a modal box: answer every one with OK
+QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.Ok)
+QMessageBox.critical = staticmethod(lambda *a, **k: QMessageBox.Ok)
+QMessageBox.information = staticmethod(lambda *a, **k: QMessageBox.Ok)
 
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "shots")
 os.makedirs(OUT, exist_ok=True)
@@ -76,6 +90,25 @@ def main() -> int:
     print("final status:", w.status.text(), flush=True)
     print("views before=%s after=%s" % (w.view_before.image_size(), w.view_after.image_size()), flush=True)
     w.grab().save(os.path.join(OUT, "upscale_full_preview.png"))
+
+    # --- the defect picker: five candidates side by side -------------------
+    w.scroll.ensureWidgetVisible(w.grp_defects, 20, 20)
+    app.processEvents()
+    w.grab().save(os.path.join(OUT, "defect_panel.png"))
+    print("defect label:", w.lbl_defects.text(), flush=True)
+
+    amounts = candidate_amounts(5)
+    base = src[230:390, 300:560].copy()
+    crops = []
+    for a in amounts:
+        tint = np.clip(base.astype(np.float32) * (1.0 + 0.30 * a), 0, 255).astype(np.uint8)
+        crops.append(tint)
+    dlg = CandidateDialog("تبييض الأسنان — اختار من 5", base, crops, amounts, w)
+    dlg.show()
+    app.processEvents()
+    dlg.grab().save(os.path.join(OUT, "defect_candidates_dialog.png"))
+    print("dialog size %dx%d, cards %d" % (dlg.width(), dlg.height(), 1 + len(crops)), flush=True)
+    dlg.close()
     return 0 if state["done"] else 1
 
 

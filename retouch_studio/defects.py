@@ -12,6 +12,8 @@ MediaPipe landmark indices used (478-point face mesh):
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import cv2
 import numpy as np
 
@@ -46,16 +48,21 @@ def _mouth_opening(shape, pts, feather=2.0):
 
 
 def teeth_mask(bgr, pts):
-    """Inner-lip area, limited to bright low-saturation pixels: the teeth."""
+    """Inner-lip area limited to teeth.
+
+    Teeth are near-neutral in Lab: the a-channel stays low even when they are
+    yellow (yellow lives on b), while gums and lips are clearly redder. Using
+    a instead of saturation means stained or shadowed teeth are still picked
+    up, and the gums are still left alone.
+    """
     shape = bgr.shape
     lips = _mouth_opening(shape, pts)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    sat = hsv[..., 1].astype(np.float32)
-    val = hsv[..., 2].astype(np.float32)
-    teeth = np.clip((val - 55) / 50.0, 0, 1) * np.clip((170 - sat) / 80.0, 0, 1)
-    m = np.clip(lips * teeth, 0, 1)
-    # never touch the lips themselves: erode a little inside the lip polygon
-    return m
+    lab = _lab(bgr)
+    a = lab[..., 1]
+    val = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[..., 2].astype(np.float32)
+    not_gum = np.clip((146.0 - a) / 12.0, 0, 1)   # gums and lips sit well above 146
+    lit = np.clip((val - 45.0) / 40.0, 0, 1)      # keep the dark mouth cavity out
+    return np.clip(lips * not_gum * lit, 0, 1)
 
 
 def whiten_teeth(bgr, pts, amount: float):
@@ -65,9 +72,11 @@ def whiten_teeth(bgr, pts, amount: float):
         return bgr
     lab = _lab(bgr)
     L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
-    L += 12.0 * amount * m
-    b -= 10.0 * amount * m          # yellow sits on +b in Lab
-    a -= 2.0 * amount * m           # a touch of red, keeps it natural
+    # saturating lift: dark or stained teeth get more, already-bright ones stop
+    # short of pure white, so the top candidate never looks chalky
+    L = L + np.clip(238.0 - L, 0, 26.0 * amount) * m
+    b -= 14.0 * amount * m          # yellow sits on +b in Lab
+    a -= 3.0 * amount * m           # a touch of red, keeps it natural
     lab[..., 0] = np.clip(L, 0, 255)
     lab[..., 1] = np.clip(a, 0, 255)
     lab[..., 2] = np.clip(b, 0, 255)
@@ -85,15 +94,24 @@ def sclera_mask(bgr, pts):
     iris = np.zeros(shape[:2], np.float32)
     for idx in (IRIS_LEFT, IRIS_RIGHT):
         if max(idx) < len(pts):
-            c = np.mean(pts[idx], axis=0)
-            r = max(2.0, float(np.linalg.norm(pts[idx[0]] - pts[idx[2]])) * 1.15)
-            cv2.circle(iris, (int(c[0]), int(c[1])), int(r), 1.0, -1)
+            ring = pts[idx]
+            c = np.mean(ring, axis=0)
+            # 468 and 473 are the iris centres; the rest sit on its rim. The
+            # radius is the mean rim distance, so the disc covers the iris and
+            # nothing else (max-distance * 1.35 drew a circle twice too big and
+            # swallowed the whole sclera).
+            rim = np.linalg.norm(ring - c, axis=1)
+            rim = rim[rim > 1.0]
+            r = max(2.0, float(rim.mean()) * 1.05 if rim.size else 4.0)
+            cv2.circle(iris, (int(c[0]), int(c[1])), int(round(r)), 1.0, -1)
     iris = cv2.GaussianBlur(iris, (0, 0), 2.0)
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     sat = hsv[..., 1].astype(np.float32)
     val = hsv[..., 2].astype(np.float32)
-    pale = np.clip((val - 80) / 70.0, 0, 1) * np.clip((120 - sat) / 60.0, 0, 1)
-    m = np.clip(opening * (1.0 - iris) * np.maximum(pale, 0.35), 0, 1)
+    # soft weighting that still works on a shadowed eye: only the lash line and
+    # the pupil (very dark) are pushed out, and the floor keeps the whites alive
+    weight = np.clip((val - 40.0) / 60.0, 0, 1) * np.clip((160.0 - sat) / 90.0, 0, 1)
+    m = np.clip(opening * (1.0 - iris) * np.maximum(weight, 0.25), 0, 1)
     m = cv2.erode(m, np.ones((3, 3), np.uint8), iterations=1)
     return cv2.GaussianBlur(m, (0, 0), 1.5)
 
@@ -107,8 +125,9 @@ def clear_eye_whites(bgr, pts, amount: float):
     L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
     # pull the a-channel towards the local pale mean, cap the change
     target = float(np.average(a, weights=m + 1e-6))
-    a = a - np.clip((a - target), -8.0, 8.0) * amount * m
-    L += 6.0 * amount * m
+    a = a - np.clip((a - target), -10.0, 10.0) * amount * m
+    L = L + np.clip(240.0 - L, 0, 20.0 * amount) * m
+    b -= 6.0 * amount * m           # takes the yellow cast off the whites
     lab[..., 0] = np.clip(L, 0, 255)
     lab[..., 1] = np.clip(a, 0, 255)
     lab[..., 2] = np.clip(b, 0, 255)
@@ -120,3 +139,62 @@ def clear_eye_whites(bgr, pts, amount: float):
 def candidate_amounts(n: int = 5, top: float = 1.0):
     """The five strengths offered for every defect fix."""
     return [round(top * (i + 1) / n, 3) for i in range(n)]
+
+
+# --- what the GUI needs ----------------------------------------------------
+
+MOUTH_BOX = INNER_LIP_UPPER + INNER_LIP_LOWER
+EYES_BOX = LEFT_EYE + RIGHT_EYE
+
+
+@dataclass
+class DefectChoice:
+    """The strength picked for each defect fix. 0.0 means untouched."""
+
+    teeth: float = 0.0
+    eyes: float = 0.0
+
+    def active(self) -> bool:
+        return self.teeth > 0 or self.eyes > 0
+
+
+def pick_main_face(faces):
+    """The biggest face in the frame, so a background face never wins."""
+    if not faces:
+        return None
+
+    def area(p):
+        return float(np.ptp(p[:, 0]) * np.ptp(p[:, 1]))
+
+    return max(faces, key=area)
+
+
+def region_box(bgr, pts, kind: str, pad: float = 0.9):
+    """Pixel box around the mouth or both eyes, padded and clipped to the frame.
+
+    The box is widened to a usable aspect so the five candidates are judged on
+    a readable crop, not a 20-pixel strip.
+    """
+    idx = MOUTH_BOX if kind == "teeth" else EYES_BOX
+    p = pts[idx]
+    x0, y0 = p.min(axis=0)
+    x1, y1 = p.max(axis=0)
+    w = max(4.0, float(x1 - x0))
+    h = max(4.0, float(y1 - y0))
+    px, py = w * pad * 0.5, h * pad * 0.8
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    half_w = w / 2.0 + px
+    half_h = max(h / 2.0 + py, half_w * 0.42)
+    H, W = bgr.shape[:2]
+    return (max(0, int(cx - half_w)), max(0, int(cy - half_h)),
+            min(W, int(cx + half_w)), min(H, int(cy + half_h)))
+
+
+def apply(bgr, pts, choice: "DefectChoice"):
+    """Apply the chosen fixes in one pass over the same landmarks."""
+    out = bgr
+    if choice.teeth > 0:
+        out = whiten_teeth(out, pts, choice.teeth)
+    if choice.eyes > 0:
+        out = clear_eye_whites(out, pts, choice.eyes)
+    return out

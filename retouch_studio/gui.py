@@ -13,20 +13,24 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal, QSettings, QRectF, QTimer
-from PySide6.QtGui import QImage, QPixmap, QColor, QPainter
+from PySide6.QtCore import Qt, QThread, Signal, QSettings, QRectF, QTimer, QSize
+from PySide6.QtGui import QImage, QPixmap, QColor, QPainter, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QSlider, QListWidget, QFileDialog, QProgressBar,
     QComboBox, QButtonGroup, QGroupBox, QMessageBox, QCheckBox, QSplitter,
     QScrollArea, QFrame, QSizePolicy, QGraphicsView, QGraphicsScene,
-    QGraphicsPixmapItem,
+    QGraphicsPixmapItem, QDialog, QToolButton,
 )
 from PIL import Image, ImageOps
 
 from .engine import Engine, Settings, SKIN_TONE_SWATCHES, find_models_dir
 from .reshape import FaceWarper, ReshapeSettings
 from .upscale import Upscaler
+from .defects import (
+    DefectChoice, apply as apply_defects, candidate_amounts, region_box,
+    pick_main_face, whiten_teeth, clear_eye_whites,
+)
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIEW_LONG_SIDE = 2000
@@ -203,6 +207,61 @@ def bgr_to_qpixmap(bgr: np.ndarray) -> QPixmap:
     return QPixmap.fromImage(img)
 
 
+def fit_pixmap(bgr: np.ndarray, max_w: int, max_h: int) -> QPixmap:
+    """Scale a crop to fit a thumbnail box, keeping its aspect."""
+    h, w = bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return bgr_to_qpixmap(bgr)
+    scale = min(max_w / w, max_h / h)
+    interp = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
+    out = cv2.resize(bgr, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                     interpolation=interp)
+    return bgr_to_qpixmap(out)
+
+
+class CandidateDialog(QDialog):
+    """Five strengths of one defect fix, side by side, plus the untouched original."""
+
+    CAPTIONS = ["1 أخف", "2", "3 متوسط", "4", "5 الأقوى"]
+
+    def __init__(self, title: str, before: np.ndarray, crops, amounts, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setLayoutDirection(Qt.RightToLeft)
+        self.chosen = 0.0
+
+        lay = QVBoxLayout(self)
+        hint = QLabel("نفس المنطقة بالظبط في الخمسة، الفرق في القوة بس. دوس على اللي يعجبك.")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+
+        def card(img, caption, value):
+            btn = QToolButton()
+            btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            btn.setIcon(QIcon(fit_pixmap(img, 150, 130)))
+            btn.setIconSize(QSize(150, 130))
+            btn.setText(caption)
+            btn.setMinimumWidth(160)
+            btn.clicked.connect(lambda _=False, v=value: self._pick(v))
+            return btn
+
+        row.addWidget(card(before, "بدون", 0.0))
+        for cap, img, a in zip(self.CAPTIONS, crops, amounts):
+            row.addWidget(card(img, cap, a))
+        lay.addLayout(row)
+
+        cancel = QPushButton("إلغاء")
+        cancel.clicked.connect(self.reject)
+        lay.addWidget(cancel, 0, Qt.AlignLeft)
+
+    def _pick(self, value):
+        self.chosen = float(value)
+        self.accept()
+
+
 
 class Cancelled(Exception):
     """Raised from a progress callback when the user presses cancel."""
@@ -257,11 +316,22 @@ class Pipeline:
         if self._engine is not None:
             self._engine.release_all()
 
+    def face_landmarks(self, bgr: np.ndarray):
+        """The main face's landmarks in pixel coordinates, or None."""
+        faces = self.warper.landmarks(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        return pick_main_face(faces)
+
     def run_full(self, bgr, settings: Settings, reshape: ReshapeSettings,
                  upscale: int, upscale_model: str, progress=None,
-                 keep_loaded: bool = False) -> np.ndarray:
+                 keep_loaded: bool = False, defects=None) -> np.ndarray:
         out = self.engine.process(bgr, settings, progress=progress, keep_loaded=keep_loaded)
         self.last_skipped = list(self.engine.skipped)
+        if defects is not None and defects.active():
+            if progress:
+                progress("معالجة العيوب (أسنان وعيون)")
+            pts = self.face_landmarks(out)
+            if pts is not None:
+                out = apply_defects(out, pts, defects)
         if reshape.active():
             if progress:
                 progress("إعادة التشكيل")
@@ -288,6 +358,7 @@ class MainWindow(QMainWindow):
         self.current_exif = None
         self.out_dir = None
         self._syncing = False
+        self.defect_choice = DefectChoice()
 
         root = QSplitter(Qt.Horizontal)
         self.setCentralWidget(root)
@@ -341,6 +412,21 @@ class MainWindow(QMainWindow):
         g.addLayout(sw_grid, 5, 0, 1, 3)
         iv.addWidget(grp)
 
+        self.grp_defects = grp_d = QGroupBox("معالجة العيوب — 5 نتايج تختار منهم")
+        gd = QGridLayout(grp_d)
+        self.btn_teeth = QPushButton("تبييض الأسنان…")
+        self.btn_teeth.setToolTip("5 درجات تبييض، تختار اللي يعجبك وتشوفه على الصورة")
+        self.btn_teeth.clicked.connect(lambda: self.pick_candidates("teeth"))
+        self.btn_eyes = QPushButton("تبييض العيون…")
+        self.btn_eyes.setToolTip("5 درجات لتصفية بياض العين، تختار اللي يعجبك")
+        self.btn_eyes.clicked.connect(lambda: self.pick_candidates("eyes"))
+        gd.addWidget(self.btn_teeth, 0, 0)
+        gd.addWidget(self.btn_eyes, 0, 1)
+        self.lbl_defects = QLabel("الأسنان: بدون — العيون: بدون")
+        self.lbl_defects.setWordWrap(True)
+        gd.addWidget(self.lbl_defects, 1, 0, 1, 2)
+        iv.addWidget(grp_d)
+
         grp2 = QGroupBox("إعادة التشكيل (صفر = بدون تغيير)")
         g2 = QGridLayout(grp2)
         self.sld_forehead = self._slider(g2, 0, "الجبهة", -100, 100, 0)
@@ -372,9 +458,11 @@ class MainWindow(QMainWindow):
         iv.addStretch(1)
 
         scroll.setWidget(inner)
+        self.scroll = scroll
         cv.addWidget(scroll, 1)
 
-        act_row = QHBoxLayout()
+        act_row = QGridLayout()
+        act_row.setSpacing(4)
         self.btn_preview = QPushButton("معاينة")
         self.btn_preview.clicked.connect(self.run_preview)
         self.btn_save = QPushButton("حفظ النتيجة…")
@@ -387,11 +475,12 @@ class MainWindow(QMainWindow):
         self.btn_cancel = QPushButton("إلغاء")
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self.cancel_work)
-        act_row.addWidget(self.btn_preview)
-        act_row.addWidget(self.btn_region)
-        act_row.addWidget(self.btn_cancel)
-        act_row.addWidget(self.btn_save)
-        act_row.addWidget(self.btn_batch)
+        # two rows: five buttons in one row get clipped on a 1366-wide screen
+        act_row.addWidget(self.btn_preview, 0, 0)
+        act_row.addWidget(self.btn_region, 0, 1)
+        act_row.addWidget(self.btn_cancel, 0, 2)
+        act_row.addWidget(self.btn_save, 1, 0)
+        act_row.addWidget(self.btn_batch, 1, 1, 1, 2)
         cv.addLayout(act_row)
 
         self.lbl_out = QLabel("مكان الحفظ: تلقائي بجانب الصور")
@@ -596,7 +685,8 @@ class MainWindow(QMainWindow):
         dst = out_dir / f"{self.files[0].stem}_retouched{suffix}"
 
         def fn(progress):
-            out = self.pipe.run_full(src, settings, reshape, factor, model, progress=progress)
+            out = self.pipe.run_full(src, settings, reshape, factor, model,
+                                     progress=progress, defects=self.defect_choice)
             save_image(dst, out, exif, as_jpg)
             return dst
 
@@ -624,6 +714,77 @@ class MainWindow(QMainWindow):
             f"({out_px / 1e6:.0f} ميجابكسل)، وده أكبر من اللي الجهاز يقدر عليه بأمان.\n"
             f"جرّب تكبير ×2، أو استخدم «معاينة منطقة» الأول.")
         return True
+
+    # ---- defect fixes: five candidates per fix --------------------------
+
+    def _defect_pts(self):
+        if self.preview_bgr is None:
+            return None
+        try:
+            return self.pipe.face_landmarks(self.preview_bgr)
+        except Exception:
+            return None
+
+    def _update_defect_label(self):
+        def fmt(v):
+            return "بدون" if v <= 0 else f"{int(round(v * 5))}/5"
+
+        self.lbl_defects.setText(
+            f"الأسنان: {fmt(self.defect_choice.teeth)} — العيون: {fmt(self.defect_choice.eyes)}")
+
+    def pick_candidates(self, kind: str):
+        """Run the five strengths, show them as crops, keep the one he picks."""
+        if self.preview_bgr is None:
+            self.status.setText("افتح صورة الأول")
+            return
+        if self.worker is not None and self.worker.isRunning():
+            self.status.setText("استنى العملية اللي شغالة تخلص الأول")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            pts = self._defect_pts()
+        finally:
+            QApplication.restoreOverrideCursor()
+        if pts is None:
+            QMessageBox.warning(
+                self, "مش لاقي وش",
+                "مش قادر أحدد ملامح الوش في الصورة دي، فمش هعرف أستهدف الأسنان "
+                "أو العيون من غير ما ألمس باقي الصورة.")
+            return
+
+        base = self.preview_bgr
+        x0, y0, x1, y1 = region_box(base, pts, kind)
+        before = base[y0:y1, x0:x1].copy()
+        amounts = candidate_amounts(5)
+        fix = whiten_teeth if kind == "teeth" else clear_eye_whites
+        crops = [fix(base, pts, a)[y0:y1, x0:x1].copy() for a in amounts]
+        title = ("تبييض الأسنان — اختار من 5" if kind == "teeth"
+                 else "تبييض العيون — اختار من 5")
+        dlg = CandidateDialog(title, before, crops, amounts, self)
+        if dlg.exec() != QDialog.Accepted:
+            self.status.setText("زي ما هي، مفيش تغيير")
+            return
+        setattr(self.defect_choice, kind, dlg.chosen)
+        self._update_defect_label()
+        self._refresh_defect_preview(pts)
+        if dlg.chosen <= 0:
+            self.status.setText("اتشال التعديل، رجعنا لبدون")
+        else:
+            self.status.setText(
+                "دي معاينة العيوب بس — اضغط «معاينة» تشوف الصورة كاملة بكل الإعدادات")
+
+    def _refresh_defect_preview(self, pts=None):
+        """Show the picked fix on the preview at once, without the full pipeline."""
+        if self.preview_bgr is None:
+            return
+        if not self.defect_choice.active():
+            self.view_after.set_image(self.preview_bgr)
+            return
+        if pts is None:
+            pts = self._defect_pts()
+        if pts is None:
+            return
+        self._show(apply_defects(self.preview_bgr, pts, self.defect_choice), self.view_after)
 
     def run_preview(self):
         """Preview the whole frame, upscaled when the factor is above 1."""
@@ -668,7 +829,8 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
 
         def fn(progress):
-            return self.pipe.run_full(src, settings, reshape, factor, model, progress=progress)
+            return self.pipe.run_full(src, settings, reshape, factor, model,
+                                      progress=progress, defects=self.defect_choice)
 
         self.set_busy(True, msg)
         self.worker = Worker(fn)
@@ -768,7 +930,8 @@ class MainWindow(QMainWindow):
                         failed.append(p.name)
                         continue
                     out = self.pipe.run_full(img, settings, reshape, factor, model,
-                                             progress=progress, keep_loaded=True)
+                                             progress=progress, keep_loaded=True,
+                                             defects=self.defect_choice)
                     suffix = ".jpg" if as_jpg else ".png"
                     save_image(out_dir / (p.stem + suffix), out, exif, as_jpg)
                     done += 1
