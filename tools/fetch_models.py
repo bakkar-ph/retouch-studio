@@ -22,6 +22,8 @@ SWINIR_PTH = "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/003_
 REALSR_PTH = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 LANDMARKER = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 
+SEGMENTER = "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"
+
 DOWNLOADS = {
     "model.onnx": f"{UPSTREAM}/model.onnx",
     "retouch_generator.onnx": "own-release",
@@ -30,6 +32,7 @@ DOWNLOADS = {
     "local_inpainting.onnx": "own-release",
     "face_landmarker.task": LANDMARKER,
     "deoldify_artistic.onnx": "own-release",
+    "selfie_multiclass_256x256.tflite": SEGMENTER,   # Apache-2.0, used by clothes
 }
 
 
