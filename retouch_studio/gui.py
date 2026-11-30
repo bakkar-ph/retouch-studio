@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import traceback
+import time
 from pathlib import Path
 
 import cv2
@@ -202,6 +203,10 @@ def bgr_to_qpixmap(bgr: np.ndarray) -> QPixmap:
     return QPixmap.fromImage(img)
 
 
+
+class Cancelled(Exception):
+    """Raised from a progress callback when the user presses cancel."""
+
 class Worker(QThread):
     progress = Signal(str)
     done = Signal(object)
@@ -214,6 +219,8 @@ class Worker(QThread):
     def run(self):
         try:
             self.done.emit(self._fn(self.progress.emit))
+        except Cancelled:
+            self.failed.emit("CANCELLED")
         except Exception:
             self.failed.emit(traceback.format_exc())
 
@@ -374,7 +381,15 @@ class MainWindow(QMainWindow):
         self.btn_save.clicked.connect(self.save_result)
         self.btn_batch = QPushButton("معالجة الفولدر")
         self.btn_batch.clicked.connect(self.run_batch)
+        self.btn_region = QPushButton("معاينة منطقة")
+        self.btn_region.setToolTip("معاينة سريعة لمنطقة صغيرة بدل الصورة كلها")
+        self.btn_region.clicked.connect(self.run_region_preview)
+        self.btn_cancel = QPushButton("إلغاء")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self.cancel_work)
         act_row.addWidget(self.btn_preview)
+        act_row.addWidget(self.btn_region)
+        act_row.addWidget(self.btn_cancel)
         act_row.addWidget(self.btn_save)
         act_row.addWidget(self.btn_batch)
         cv.addLayout(act_row)
@@ -483,8 +498,9 @@ class MainWindow(QMainWindow):
 
     def set_busy(self, busy: bool, msg: str = ""):
         for b in (self.btn_open, self.btn_folder, self.btn_preview,
-                  self.btn_save, self.btn_batch):
+                  self.btn_region, self.btn_save, self.btn_batch):
             b.setEnabled(not busy)
+        self.btn_cancel.setEnabled(busy)
         if msg:
             self.status.setText(msg)
 
@@ -595,54 +611,126 @@ class MainWindow(QMainWindow):
         self.set_busy(False, f"اتحفظت: {dst.name}\n{dst.parent}")
         self._warn_skipped()
 
+    MAX_OUTPUT_PIXELS = 80_000_000  # ~240 MB per frame at 3 bytes/pixel
+
+    def _too_big(self, shape, factor: int) -> bool:
+        h, w = shape[:2]
+        out_px = w * factor * h * factor
+        if out_px <= self.MAX_OUTPUT_PIXELS:
+            return False
+        QMessageBox.warning(
+            self, "التكبير كبير أوي",
+            f"الصورة كلها بتكبير ×{factor} هتبقى {w * factor}×{h * factor} "
+            f"({out_px / 1e6:.0f} ميجابكسل)، وده أكبر من اللي الجهاز يقدر عليه بأمان.\n"
+            f"جرّب تكبير ×2، أو استخدم «معاينة منطقة» الأول.")
+        return True
+
     def run_preview(self):
+        """Preview the whole frame, upscaled when the factor is above 1."""
         if self.preview_bgr is None:
             self.status.setText("اختار صورة الأول")
             return
         settings, reshape = self.settings(), self.reshape()
         factor, model = self.upscale_cfg()
         src = self.preview_bgr.copy()
-
         self._preview_factor = factor
         self._preview_region = None
+        if factor > 1 and self._too_big(src.shape, factor):
+            return
+        # both panels show the whole photo, so the framing never changes
+        self.view_before.set_image(src)
+        self._start_preview(src, settings, reshape, factor, model,
+                            "جاري التكبير والمعاينة…" if factor > 1 else "جاري المعاينة…")
+
+    def run_region_preview(self):
+        """Optional quick look: one small region, before and after."""
+        if self.preview_bgr is None:
+            self.status.setText("اختار صورة الأول")
+            return
+        settings, reshape = self.settings(), self.reshape()
+        factor, model = self.upscale_cfg()
+        src = self.preview_bgr.copy()
+        self._preview_factor = factor
         if factor > 1:
-            # Upscale preview: one region, shown before and after, so the result
-            # reads as real detail instead of a zoom. The saved file is always
-            # the whole photo.
             h, w = src.shape[:2]
             side = min(UPSCALE_PREVIEW_CROP, h, w)
             y, x = (h - side) // 2, (w - side) // 2
             region = src[y:y + side, x:x + side]
             self._preview_region = region.copy()
-            self.view_before.set_image(region)
             src = region
+        self.view_before.set_image(src)
+        self._start_preview(src, settings, reshape, factor, model, "جاري معاينة المنطقة…")
+
+    def _start_preview(self, src, settings, reshape, factor, model, msg):
+        self._cancel = False
+        self._t0 = time.time()
+        self.progress.setMaximum(0)
+        self.progress.setValue(0)
 
         def fn(progress):
             return self.pipe.run_full(src, settings, reshape, factor, model, progress=progress)
 
-        self.set_busy(True, "جاري المعاينة…")
+        self.set_busy(True, msg)
         self.worker = Worker(fn)
-        self.worker.progress.connect(lambda m: self.status.setText(m))
+        self.worker.progress.connect(self._on_progress)
         self.worker.done.connect(self._preview_done)
         self.worker.failed.connect(self._failed)
         self.worker.start()
+
+    def _on_progress(self, msg: str):
+        if msg.startswith("upscale tile"):
+            try:
+                done, total = msg.split()[-1].split("/")
+                done, total = int(done), int(total)
+            except Exception:
+                self.status.setText(msg)
+                return
+            self.progress.setMaximum(total)
+            self.progress.setValue(done)
+            elapsed = time.time() - self._t0
+            left = (elapsed / max(1, done)) * (total - done)
+            self.status.setText(
+                f"التكبير ×{self._preview_factor}: {done}/{total} — "
+                f"باقي حوالي {max(1, int(left))} ثانية")
+            if self._cancel:
+                raise Cancelled()
+            return
+        self.status.setText(msg)
+        if self._cancel:
+            raise Cancelled()
+
+    def cancel_work(self):
+        self._cancel = True
+        self.status.setText("بوقف بعد الجزء الحالي…")
 
     def _preview_done(self, out):
         self._show(out, self.view_after)
         self.fit_views()
         self.set_busy(False, "المعاينة جاهزة")
+        self.progress.setMaximum(1)
+        self.progress.setValue(1)
         factor = getattr(self, "_preview_factor", 1)
         region = getattr(self, "_preview_region", None)
-        if factor > 1 and region is not None and self.current_image is not None:
-            rh, rw = region.shape[:2]
+        if factor > 1 and self.current_image is not None:
             oh, ow = out.shape[:2]
             fh, fw = self.current_image.shape[:2]
-            self.status.setText(
-                f"المعاينة: نفس المنطقة {rw}×{rh} قبل وبعد التكبير ×{factor} = {ow}×{oh}، "
-                f"والملف النهائي {fw * factor}×{fh * factor}")
+            if region is not None:
+                rh, rw = region.shape[:2]
+                self.status.setText(
+                    f"معاينة منطقة {rw}×{rh} بتكبير ×{factor} = {ow}×{oh}، "
+                    f"والملف النهائي {fw * factor}×{fh * factor}")
+            else:
+                self.status.setText(
+                    f"الصورة كاملة بعد التكبير ×{factor}: {ow}×{oh} "
+                    f"(كانت {fw}×{fh}) — المحفوظ بنفس الحجم الكبير")
         self._warn_skipped()
 
     def _failed(self, tb: str):
+        self.progress.setMaximum(1)
+        self.progress.setValue(0)
+        if tb == "CANCELLED":
+            self.set_busy(False, "اتلغى — الصورة زي ما هي")
+            return
         self.set_busy(False, "حصل خطأ")
         QMessageBox.critical(self, "خطأ", friendly_error(tb))
 
