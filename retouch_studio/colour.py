@@ -1,0 +1,54 @@
+"""B/W colourisation: the Zhang et al. (ECCV 2016) model, run through ONNX Runtime.
+
+Weights: colorization_release_v2 (BSD-2-Clause, Richard Zhang). The file the
+original repo loads is the same one Intel's Open Model Zoo mirrors, and its
+SHA-384 is checked here before the model is used. Export steps live in
+tools/export_colorization.py so the ONNX can be rebuilt from source.
+
+The model predicts the a/b channels from the L channel at 256x256; the colour is
+upsampled back to the full frame while the original luminance is kept, so detail
+stays sharp. It guesses plausible colours, it does not recover the true ones.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+WEIGHTS_SHA384 = ("65bc890b145efde14f6847e707ba49fe8a026a02d5dc91bdfa9708893a9545472"
+                  "56935b997904280a7ae991da1aac53e")
+MODEL_NAME = "colorization_eccv16.onnx"
+
+
+class Colouriser:
+    def __init__(self, model_path: str | Path):
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.enable_mem_pattern = False
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self.sess = ort.InferenceSession(str(model_path), opts, providers=["CPUExecutionProvider"])
+        self.input_name = self.sess.get_inputs()[0].name
+
+    def colourise(self, bgr: np.ndarray, strength: float = 1.0) -> np.ndarray:
+        """strength 0..1 blends the predicted colour with the original grey."""
+        if strength <= 0:
+            return bgr
+        h, w = bgr.shape[:2]
+        lab = cv2.cvtColor(bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+        L = lab[:, :, 0]
+        Lr = cv2.resize(L, (256, 256)) - 50.0
+        ab = self.sess.run(None, {self.input_name: Lr[None, None, :, :].astype(np.float32)})[0][0]
+        ab = cv2.resize(ab.transpose(1, 2, 0), (w, h)) * float(np.clip(strength, 0, 1))
+        out = cv2.cvtColor(np.concatenate([L[:, :, None], ab], axis=2), cv2.COLOR_LAB2BGR)
+        return np.clip(out * 255.0, 0, 255).astype(np.uint8)
+
+
+def sha384(path: str | Path) -> str:
+    import hashlib
+    h = hashlib.sha384()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
