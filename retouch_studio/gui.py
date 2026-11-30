@@ -37,6 +37,7 @@ from .oldphoto import restore as restore_old
 from .colour import Colouriser
 from .teeth import reconstruct as reconstruct_teeth
 
+TEETH_RESTORE_ENABLED = False   # tooth repair does not clearly beat the original yet
 COLOUR_ENABLED = False   # colourisation is not shipped, see MainWindow.__init__
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
@@ -467,6 +468,7 @@ class MainWindow(QMainWindow):
         self.btn_teeth_restore.setToolTip(
             "بيسدّ التسوس والكسر الصغير في الضرس ويساوي أطوال الأسنان، 5 درجات")
         self.btn_teeth_restore.clicked.connect(lambda: self.pick_candidates("teeth_restore"))
+        self.btn_teeth_restore.setVisible(TEETH_RESTORE_ENABLED)
         gd.addWidget(self.btn_teeth, 0, 0)
         gd.addWidget(self.btn_eyes, 0, 1)
         gd.addWidget(self.btn_chin, 1, 0)
