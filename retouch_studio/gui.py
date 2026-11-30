@@ -29,6 +29,24 @@ PREVIEW_LONG_SIDE = 1200
 UPSCALE_PREVIEW_CROP = 280  # upscale preview shows a 100% crop, not the whole frame
 
 
+def friendly_error(tb: str) -> str:
+    """Turn a worker traceback into a message that makes sense on his screen."""
+    low = tb.lower()
+    if ("modelloaderror" in low or "bad allocation" in low
+            or "out of memory" in low or "memoryerror" in low):
+        return (
+            "الذاكرة مش كفاية لتحميل النموذج.\n\n"
+            "اقفل لايت روم وفوتوشوب وجوجل كروم (وأي برنامج تقيل تاني) وجرب تاني.\n"
+            "ولو لسه، جرّب صورة أصغر أو قلل قوة التنعيم."
+        )
+    if "onnxruntimeerror" in low or "failed to load" in low:
+        return "حصلت مشكلة في تحميل أحد نماذج الذكاء الاصطناعي.\nاقفل البرامج التانية وجرب تاني."
+    if "filenotfound" in low or "missing model" in low:
+        return "ملفات النماذج ناقصة من التسطيب. أعد تثبيت البرنامج."
+    last = tb.strip().splitlines()[-1] if tb.strip() else ""
+    return last or "حصل خطأ غير متوقع."
+
+
 def bgr_to_qpixmap(bgr: np.ndarray) -> QPixmap:
     rgb = np.ascontiguousarray(bgr[:, :, ::-1])
     h, w = rgb.shape[:2]
@@ -60,6 +78,7 @@ class Pipeline:
         self._engine = None
         self._warper = None
         self._upscalers = {}
+        self.last_skipped: list[str] = []
 
     @property
     def engine(self) -> Engine:
@@ -82,6 +101,7 @@ class Pipeline:
     def run_full(self, bgr, settings: Settings, reshape: ReshapeSettings,
                  upscale: int, upscale_model: str, progress=None) -> np.ndarray:
         out = self.engine.process(bgr, settings, progress=progress)
+        self.last_skipped = list(self.engine.skipped)
         if reshape.active():
             if progress:
                 progress("إعادة التشكيل")
@@ -313,10 +333,23 @@ class MainWindow(QMainWindow):
     def _preview_done(self, out):
         self._show(out, self.lbl_after)
         self.set_busy(False, "المعاينة جاهزة")
+        self._warn_skipped()
 
     def _failed(self, tb: str):
         self.set_busy(False, "حصل خطأ")
-        QMessageBox.critical(self, "خطأ", tb.splitlines()[-1])
+        QMessageBox.critical(self, "خطأ", friendly_error(tb))
+
+    def _warn_skipped(self):
+        skipped = self.pipe.last_skipped
+        if not skipped:
+            return
+        self.pipe.last_skipped = []
+        QMessageBox.warning(
+            self, "بعض الخطوات اتخطت",
+            "الذاكرة مش كفاية لـ: " + "، ".join(skipped) + "\n\n"
+            "باقي الأدوات اشتغلت عادي. اقفل لايت روم/فوتوشوب/كروم وجرب تاني، "
+            "أو قلل قوة التنعيم.",
+        )
 
     def run_batch(self):
         if not self.files:
@@ -362,6 +395,7 @@ class MainWindow(QMainWindow):
         def on_done(res):
             done, failed = res
             self.set_busy(False, f"خلص: {done} صورة في فولدر retouched" + (f" — فشل: {len(failed)}" if failed else ""))
+            self._warn_skipped()
         self.worker.done.connect(on_done)
         self.worker.failed.connect(self._failed)
         self.worker.start()

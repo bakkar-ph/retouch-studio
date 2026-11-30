@@ -61,8 +61,8 @@ jobs:
       - name: Create pre-release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.1
-          name: Retouch Studio v0.1.1
+          tag_name: v0.1.2
+          name: Retouch Studio v0.1.2
           prerelease: true
           files: |
             RetouchStudio-Setup.exe

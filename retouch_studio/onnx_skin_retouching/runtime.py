@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import gc
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -51,20 +53,70 @@ class FaceDetection:
         }
 
 
+class ModelLoadError(RuntimeError):
+    """A model could not be loaded - missing file, or not enough free memory."""
+
+    def __init__(self, model: str, reason: str):
+        super().__init__(f"{model}: {reason}")
+        self.model = model
+        self.reason = reason
+
+    @property
+    def out_of_memory(self) -> bool:
+        low = self.reason.lower()
+        return "alloc" in low or "memory" in low
+
+
+def session_options(frugal: bool = False) -> "onnxruntime.SessionOptions":
+    """Memory-first ONNX Runtime options.
+
+    These machines run the app next to Lightroom, Photoshop and Chrome. With the
+    default CPU memory arena and memory pattern on, ORT keeps large per-node
+    blocks alive after a model is released, so loading the next model can fail
+    with 'bad allocation' on an 8 GB machine. Arena and pattern off returns the
+    memory when a session is dropped; sequential execution and few threads keep
+    the peak down too.
+    """
+    so = onnxruntime.SessionOptions()
+    so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
+    so.enable_cpu_mem_arena = False
+    so.enable_mem_pattern = False
+    so.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+    so.intra_op_num_threads = 1 if frugal else max(1, min(4, os.cpu_count() or 4))
+    so.inter_op_num_threads = 1
+    return so
+
+
 class OrtModel:
     """Small wrapper that records ONNX input/output names at startup."""
 
     def __init__(self, path: Path, providers: Sequence[str]):
         if not path.exists():
-            raise FileNotFoundError(
-                f"missing ONNX model: {path}. Export it first or pass a valid model_dir."
-            )
+            raise ModelLoadError(path.name, "missing model file")
         self.path = path
-        self.session = onnxruntime.InferenceSession(str(path), providers=list(providers))
+        self.session = self._open(path, providers)
         self.input_names = [node.name for node in self.session.get_inputs()]
         self.output_names = [node.name for node in self.session.get_outputs()]
         self.input_shapes = [node.shape for node in self.session.get_inputs()]
         self.output_shapes = [node.shape for node in self.session.get_outputs()]
+
+    @staticmethod
+    def _open(path: Path, providers: Sequence[str]):
+        """Load the session, retrying once with the most frugal settings."""
+        last: Exception | None = None
+        for frugal in (False, True):
+            try:
+                return onnxruntime.InferenceSession(
+                    str(path), sess_options=session_options(frugal), providers=list(providers)
+                )
+            except Exception as exc:  # onnxruntime raises its own error types
+                last = exc
+                gc.collect()
+        raise ModelLoadError(path.name, str(last))
+
+    def close(self) -> None:
+        self.session = None
+        gc.collect()
 
     def run(self, *inputs: np.ndarray) -> List[np.ndarray]:
         if len(inputs) != len(self.input_names):

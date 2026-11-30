@@ -23,7 +23,7 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 
-from .onnx_skin_retouching.runtime import OrtModel, choose_providers
+from .onnx_skin_retouching.runtime import ModelLoadError, OrtModel, choose_providers
 import retouch_studio.onnx_skin_retouching.runtime as rt
 from .onnx_skin_retouching.utils import (
     get_crop_bbox,
@@ -65,6 +65,7 @@ class Engine:
         self.local_inpainting_model: Optional[OrtModel] = None
         self.generator_model: Optional[OrtModel] = None
         self.skin_mask_model: Optional[OrtModel] = None
+        self.skipped: list[str] = []  # stages skipped because a model would not load
         self._helper = self._make_helper()
 
     # ---- model lifecycle ---------------------------------------------------
@@ -94,7 +95,16 @@ class Engine:
 
     def _release(self, *attrs: str):
         for attr in attrs:
+            model = getattr(self, attr, None)
+            if model is not None and hasattr(model, "close"):
+                try:
+                    model.close()
+                except Exception:
+                    pass
             setattr(self, attr, None)
+        # The helper holds its own references to the sessions; without this the
+        # released models stay alive and the next load runs out of memory.
+        self._sync_helper()
         gc.collect()
 
     def _sync_helper(self):
@@ -194,36 +204,45 @@ class Engine:
                 progress(msg)
 
         rgbs = [im[:, :, ::-1].copy() for im in images]
+        self.skipped = []
 
         note("كشف الوجوه")
-        rois_per_image = []
-        for rgb in rgbs:
-            bboxes = self._detect(rgb)
-            rois = []
-            for bbox in bboxes:
-                try:
-                    roi, _, tblr = get_roi_without_padding(rgb, bbox)
+        rois_per_image: list = [[] for _ in rgbs]
+        try:
+            for rgb, rois in zip(rgbs, rois_per_image):
+                for bbox in self._detect(rgb):
+                    try:
+                        roi, _, tblr = get_roi_without_padding(rgb, bbox)
+                    except ValueError:
+                        continue
                     rois.append((roi, tblr))
-                except ValueError:
-                    continue
-            rois_per_image.append(rois)
+        except ModelLoadError:
+            self.skipped.append("كشف الوجوه")
+            rois_per_image = [[] for _ in rgbs]
+        self._release("face_detector_model")
 
-        if s.heal > 0.01:
+        if s.heal > 0.01 and any(rois_per_image):
             note("إزالة الحبوب")
-            for rois in rois_per_image:
-                for i, (roi, tblr) in enumerate(rois):
-                    healed = self._heal_roi(roi)
-                    rois[i] = (cv2.addWeighted(roi, 1.0 - s.heal, healed, s.heal, 0), tblr)
-        self._release("local_detection_model", "local_inpainting_model")
+            try:
+                for rois in rois_per_image:
+                    for i, (roi, tblr) in enumerate(rois):
+                        healed = self._heal_roi(roi)
+                        rois[i] = (cv2.addWeighted(roi, 1.0 - s.heal, healed, s.heal, 0), tblr)
+            except ModelLoadError:
+                self.skipped.append("إزالة الحبوب")
+            self._release("local_detection_model", "local_inpainting_model")
 
-        if s.smoothing > 0.01:
+        if s.smoothing > 0.01 and any(rois_per_image):
             note("تنعيم البشرة")
-            self._load("generator_model", "retouch_generator.onnx")
-            self._sync_helper()
-            for rois in rois_per_image:
-                for i, (roi, tblr) in enumerate(rois):
-                    rois[i] = (self._smooth_with_loaded(roi, s.smoothing), tblr)
-        self._release("generator_model")
+            try:
+                self._load("generator_model", "retouch_generator.onnx")
+                self._sync_helper()
+                for rois in rois_per_image:
+                    for i, (roi, tblr) in enumerate(rois):
+                        rois[i] = (self._smooth_with_loaded(roi, s.smoothing), tblr)
+            except ModelLoadError:
+                self.skipped.append("تنعيم البشرة")
+            self._release("generator_model")
 
         outs = []
         for rgb, rois in zip(rgbs, rois_per_image):
@@ -235,13 +254,16 @@ class Engine:
         if s.dnb > 0.01 or s.skin_tone > 0.01:
             note("اللمسات الأخيرة")
             idx = max(0, min(s.skin_tone_index, len(SKIN_TONE_SWATCHES) - 1))
-            for i, (rgb, bgr_out) in enumerate(zip(rgbs, outs)):
-                mask = self._skin_mask(rgb)
-                if s.dnb > 0.01:
-                    bgr_out = self._dnb(bgr_out, mask, s.dnb)
-                if s.skin_tone > 0.01:
-                    bgr_out = self._skin_tone(bgr_out, mask, SKIN_TONE_SWATCHES[idx][1], s.skin_tone)
-                outs[i] = bgr_out
+            try:
+                for i, (rgb, bgr_out) in enumerate(zip(rgbs, outs)):
+                    mask = self._skin_mask(rgb)
+                    if s.dnb > 0.01:
+                        bgr_out = self._dnb(bgr_out, mask, s.dnb)
+                    if s.skin_tone > 0.01:
+                        bgr_out = self._skin_tone(bgr_out, mask, SKIN_TONE_SWATCHES[idx][1], s.skin_tone)
+                    outs[i] = bgr_out
+            except ModelLoadError:
+                self.skipped.append("اللمسات الأخيرة")
         self._release("skin_mask_model", "face_detector_model")
         return outs
 
