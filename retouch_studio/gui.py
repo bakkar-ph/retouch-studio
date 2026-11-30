@@ -35,6 +35,7 @@ from .chin import lift_fold
 from .clothes import smooth_clothes
 from .oldphoto import restore as restore_old
 from .colour import Colouriser
+from .deblur import deblur as restormer_deblur
 from .teeth import reconstruct as reconstruct_teeth
 
 TEETH_RESTORE_ENABLED = False   # tooth repair does not clearly beat the original yet
@@ -340,7 +341,11 @@ class Pipeline:
                  upscale: int, upscale_model: str, progress=None,
                  keep_loaded: bool = False, defects=None, clothes: float = 0.0,
                  old_photo: float = 0.0, colour: float = 0.0,
-                 colour_warmth: float = 0.0, teeth: float = 0.0) -> np.ndarray:
+                 colour_warmth: float = 0.0, teeth: float = 0.0,
+                 deblur: float = 0.0) -> np.ndarray:
+        if deblur > 0:
+            bgr = restormer_deblur(bgr, deblur, self.model_dir / "restormer_deblur.onnx",
+                                   progress=progress)
         if old_photo > 0:
             if progress:
                 progress("ترميم الصورة القديمة")
@@ -480,6 +485,18 @@ class MainWindow(QMainWindow):
         iv.addWidget(grp_d)
 
         # Colourisation: DeOldify (Artistic, MIT), CPU, about 9 s per photo and 1.4 GB RAM.
+        grp_b = QGroupBox("فك الغبش (Deblur)")
+        gb = QGridLayout(grp_b)
+        self.sld_deblur = self._slider(gb, 0, "قوة فك الغبش", 0, 100, 0)
+        self.sld_deblur.setToolTip(
+            "بيشيل غبش الحركة (اهتزاز الكاميرا) بنموذج Restormer. صفر = مطفي. "
+            "بطيء: كل صورة ميجابكسل بياخد من نص دقيقة لدقيقة ونص، اضغط «معاينة» تشوف النتيجة")
+        note = QLabel("بطيء شوية على الأجهزة العادية، مناسب للغبش الخفيف والمتوسط")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #666;")
+        gb.addWidget(note, 1, 0, 1, 3)
+        iv.addWidget(grp_b)
+
         grp_c = QGroupBox("تلوين صورة أبيض وأسود (Colourise)")
         grp_c.setVisible(COLOUR_ENABLED)
         gc = QGridLayout(grp_c)
@@ -764,7 +781,8 @@ class MainWindow(QMainWindow):
                                      old_photo=self.old_amount,
                                      colour=self.colour_amount,
                                      colour_warmth=self.sld_warm.value() / 100.0,
-                                     teeth=self.teeth_amount)
+                                     teeth=self.teeth_amount,
+                                     deblur=self.sld_deblur.value() / 100.0)
             save_image(dst, out, exif, as_jpg)
             return dst
 
@@ -1018,7 +1036,8 @@ class MainWindow(QMainWindow):
                                       old_photo=self.old_amount,
                                       colour=self.colour_amount,
                                       colour_warmth=self.sld_warm.value() / 100.0,
-                                      teeth=self.teeth_amount)
+                                      teeth=self.teeth_amount,
+                                     deblur=self.sld_deblur.value() / 100.0)
 
         self.set_busy(True, msg)
         self.worker = Worker(fn)
@@ -1124,7 +1143,8 @@ class MainWindow(QMainWindow):
                                              old_photo=self.old_amount,
                                              colour=self.colour_amount,
                                              colour_warmth=self.sld_warm.value() / 100.0,
-                                             teeth=self.teeth_amount)
+                                             teeth=self.teeth_amount,
+                                     deblur=self.sld_deblur.value() / 100.0)
                     suffix = ".jpg" if as_jpg else ".png"
                     save_image(out_dir / (p.stem + suffix), out, exif, as_jpg)
                     done += 1

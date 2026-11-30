@@ -17,7 +17,7 @@ OWN_REPO = "bakkar-ph/retouch-studio"
 OWN_TAG = "models-v1"
 OWN_ASSETS = {"retouch_generator.onnx", "face_detector.onnx",
               "local_detection.onnx", "local_inpainting.onnx",
-              "deoldify_artistic.onnx"}   # DeOldify Artistic (MIT) exported by us, see tools/export_deoldify.py
+              "deoldify_artistic.onnx", "restormer_deblur.onnx"}   # DeOldify Artistic (MIT) exported by us, see tools/export_deoldify.py
 SWINIR_PTH = "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.pth"
 REALSR_PTH = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 LANDMARKER = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
@@ -32,6 +32,7 @@ DOWNLOADS = {
     "local_inpainting.onnx": "own-release",
     "face_landmarker.task": LANDMARKER,
     "deoldify_artistic.onnx": "own-release",
+    "restormer_deblur.onnx": "own-release",   # Restormer GoPro (MIT), ONNX from bihanikeshav/selects-onnx
     "selfie_multiclass_256x256.tflite": SEGMENTER,   # Apache-2.0, used by clothes
 }
 
