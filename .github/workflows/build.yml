@@ -42,6 +42,13 @@ jobs:
           else { Write-Host "no selftest report written" }
           if ($p.ExitCode -ne 0) { throw "Packaged app failed its start-up self-test (exit $($p.ExitCode))" }
 
+      - name: Smoke test the window
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $p = Start-Process -FilePath "dist\RetouchStudio\RetouchStudio.exe" -ArgumentList "--selftest-gui" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Packaged app could not build its window (exit $($p.ExitCode))" }
+
       - name: Install NSIS
         run: choco install nsis -y
 

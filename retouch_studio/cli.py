@@ -36,6 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="output format; png is lossless (default) so untouched pixels stay bit-identical")
     p.add_argument("--quality", type=int, default=100, help="JPEG quality when --format jpg")
     p.add_argument("--selftest", action="store_true", help="run engine self-test and exit")
+    p.add_argument("--selftest-gui", action="store_true",
+                   help="build the main window offscreen and exit (checks the GUI starts)")
     return p
 
 
@@ -67,12 +69,60 @@ def selftest(model_dir: Path) -> int:
     return 0
 
 
+def selftest_gui() -> int:
+    """Build the real window offscreen, so a broken GUI import or widget
+    fails the build instead of the user's first double-click."""
+    import os
+    import traceback
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    try:
+        import numpy as np
+        from PySide6.QtWidgets import QApplication
+        from .gui import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        w = MainWindow()
+        w.resize(1366, 700)
+        w.show()
+        app.processEvents()
+
+        for name in ("btn_open", "btn_folder", "btn_preview", "btn_save", "btn_batch",
+                     "btn_fit", "btn_100", "view_before", "view_after"):
+            if not hasattr(w, name):
+                print(f"SELFTEST-GUI FAIL: missing {name}")
+                return 3
+
+        img = np.zeros((600, 800, 3), dtype=np.uint8)
+        img[:] = (30, 60, 120)
+        w.view_before.set_image(img)
+        w.view_after.set_image(img.copy())
+        w.actual_size_views()
+        w.view_before.scale(2.0, 2.0)
+        w.view_before.changed.emit()
+        app.processEvents()
+        if abs(w.view_after.transform().m11() - 2.0) > 1e-6:
+            print("SELFTEST-GUI FAIL: zoom did not reach the second view")
+            return 4
+        w.fit_views()
+        app.processEvents()
+        w.close()
+    except Exception:
+        traceback.print_exc()
+        print("SELFTEST-GUI FAIL: the window did not build")
+        return 5
+    print("SELFTEST-GUI OK (window builds, zoom stays in sync)")
+    return 0
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     model_dir = Path(args.model_dir) if args.model_dir else find_models_dir()
 
     if args.selftest:
         return selftest(model_dir)
+
+    if args.selftest_gui:
+        return selftest_gui()
 
     if not args.input or not args.output:
         print("error: input and output are required (or use --selftest)", file=sys.stderr)
