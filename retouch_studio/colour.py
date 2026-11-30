@@ -32,12 +32,13 @@ class Colouriser:
         self.input_name = self.sess.get_inputs()[0].name
 
     def colourise(self, bgr: np.ndarray, strength: float = 1.0,
-                  warmth: float = 0.0) -> np.ndarray:
+                  warmth: float = 0.0, fix_skin: bool = True) -> np.ndarray:
         """Colour a black-and-white frame.
 
         strength 0..1 blends the predicted colour back toward the original grey.
         warmth -1..1 shifts the colour temperature: + is warmer (the model tends
         to come out cool on faces), - is cooler. It moves b, and a little of a.
+        fix_skin damps the magenta the model puts on faces; luma is never touched.
         """
         if strength <= 0:
             return bgr
@@ -53,7 +54,28 @@ class Colouriser:
             ab[..., 0] += warm * 3.0     # a little red rides along with the warmth
         ab = ab * float(np.clip(strength, 0, 1))
         out = cv2.cvtColor(np.concatenate([L[:, :, None], ab], axis=2), cv2.COLOR_LAB2BGR)
-        return np.clip(out * 255.0, 0, 255).astype(np.uint8)
+        out = np.clip(out * 255.0, 0, 255).astype(np.uint8)
+        if fix_skin:
+            out = self._fix_skin(out)
+        return out
+
+    @staticmethod
+    def _fix_skin(bgr: np.ndarray) -> np.ndarray:
+        """Pull the a channel back toward real skin where the frame is skin-toned.
+
+        The ECCV16 model predicts a very high a on faces, which reads as magenta.
+        Restricting the correction to the skin range leaves clothes and background
+        alone, and only a and b move, so brightness and detail are unchanged.
+        """
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+        mask = cv2.inRange(ycc, (0, 133, 77), (255, 180, 135))
+        mask = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 6)[..., None]
+        a = (lab[:, :, 1] - 128.0) * (1.0 - mask[:, :, 0] * 0.55)
+        b = (lab[:, :, 2] - 128.0) + mask[:, :, 0] * 6.0
+        lab[:, :, 1] = np.clip(a + 128.0, 0, 255)
+        lab[:, :, 2] = np.clip(b + 128.0, 0, 255)
+        return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
 def sha384(path: str | Path) -> str:
