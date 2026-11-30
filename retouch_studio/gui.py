@@ -360,7 +360,8 @@ class Pipeline:
                         progress("ترميم الأسنان")
                     out = reconstruct_teeth(out, pts, teeth)
                 if clothes > 0:
-                    out = smooth_clothes(out, pts, clothes)
+                    out = smooth_clothes(out, pts, clothes,
+                                         model_dir=self.model_dir)
         if reshape.active():
             if progress:
                 progress("إعادة التشكيل")

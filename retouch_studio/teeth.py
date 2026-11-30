@@ -104,7 +104,14 @@ def _tooth_rows(mask: np.ndarray, xa: int, xb: int):
 
 def _even_arch(bgr: np.ndarray, mask: np.ndarray, upper: bool,
                amount: float) -> np.ndarray:
-    """Even one arch's tooth heights toward its own median, anchored at the gum."""
+    """Even one arch's tooth heights toward its own median, anchored at the gum.
+
+    The correction is applied as one smooth vertical displacement field over the
+    whole arch, not as a separate warp per tooth: per-tooth rectangles left
+    visible seams and hard edges where each tooth's box ended. Scale and anchor
+    vary smoothly across the columns, so neighbouring teeth blend into each
+    other and nothing outside the arch mask moves.
+    """
     teeth = split_teeth(bgr, mask)
     if len(teeth) < 2:
         return bgr
@@ -116,46 +123,69 @@ def _even_arch(bgr: np.ndarray, mask: np.ndarray, upper: bool,
     if target <= 0:
         return bgr
 
-    out = bgr.astype(np.float32)
+    box = _band(mask)
+    if box is None:
+        return bgr
+    bx0, by0, bx1, by1 = box
+    pad = 6
+    bx0, by0 = max(0, bx0 - pad), max(0, by0 - pad)
+    bx1, by1 = min(bgr.shape[1], bx1 + pad), min(bgr.shape[0], by1 + pad)
+    cw = bx1 - bx0
+    if cw < 4:
+        return bgr
+
+    scale_col = np.ones(cw, np.float32)
+    anchor_col = np.full(cw, (by0 + by1) * 0.5, np.float32)
+    filled = np.zeros(cw, bool)
     for (xa, xb), r in zip(teeth, rows):
         if r is None:
             continue
         ya, yb = r
         h = yb - ya
-        if h < 4:
-            continue
-        # a tooth whose measured height is far from the arch median is usually
-        # a bad segmentation (a corner, a tooth seen edge-on), not a real
-        # outlier, and stretching it smears the gum line
         if h < 8 or h > 2.2 * target:
             continue
-        scale = float(np.clip(target / h, 0.82, 1.25))
-        scale = 1.0 + (scale - 1.0) * float(np.clip(amount, 0, 1))
-        if abs(scale - 1.0) < 0.02:
+        sc = float(np.clip(target / h, 0.82, 1.25))
+        sc = 1.0 + (sc - 1.0) * float(np.clip(amount, 0, 1))
+        a0, a1 = max(0, xa - bx0), min(cw, xb - bx0)
+        if a1 <= a0:
             continue
-        # the gum end stays put; the incisal edge is what moves
-        anchor = ya if upper else yb
-        pad = 3
-        cy0, cy1 = max(0, ya - pad), min(bgr.shape[0], yb + pad)
-        cx0, cx1 = max(0, xa - 2), min(bgr.shape[1], xb + 2)
-        crop = bgr[cy0:cy1, cx0:cx1]
-        ch, cw = crop.shape[:2]
-        yy = np.arange(ch, dtype=np.float32) + cy0
-        ysrc = anchor + (yy - anchor) / scale
-        # remap coordinates are relative to the crop, not to the whole photo:
-        # passing global rows sampled outside the crop and smeared lip colour
-        # across the tooth
-        mapx = np.tile(np.arange(cw, dtype=np.float32)[None, :], (ch, 1))
-        mapy = np.tile((ysrc - cy0)[:, None], (1, cw))
-        warped = cv2.remap(crop, mapx, mapy, cv2.INTER_CUBIC,
-                           borderMode=cv2.BORDER_REFLECT101)
-        # weight from the sharp tooth mask only: a soft mask let the warp drag
-        # gum and mouth interior across the tooth and smeared it into a slab
-        hard = (mask[cy0:cy1, cx0:cx1] > 0.55).astype(np.float32)
-        weight = cv2.GaussianBlur(hard, (0, 0), 0.9)
-        weight = np.clip(weight, 0, 1)[..., None]
-        out[cy0:cy1, cx0:cx1] += (warped.astype(np.float32)
-                                  - crop.astype(np.float32)) * weight
+        scale_col[a0:a1] = sc
+        anchor_col[a0:a1] = ya if upper else yb
+        filled[a0:a1] = True
+    if not np.any(filled):
+        return bgr
+    # carry the last known value across the gaps between teeth, then smooth, so
+    # the field has no steps at a tooth boundary
+    idx = np.where(filled, np.arange(cw), -1)
+    np.maximum.accumulate(idx, out=idx)
+    first = int(idx[idx >= 0][0]) if np.any(idx >= 0) else 0
+    idx[idx < 0] = first
+    scale_col = scale_col[idx]
+    anchor_col = anchor_col[idx]
+    sigma = max(2.0, cw * 0.03)
+    scale_col = cv2.GaussianBlur(scale_col.reshape(1, -1), (0, 0), sigma).ravel()
+    anchor_col = cv2.GaussianBlur(anchor_col.reshape(1, -1), (0, 0), sigma).ravel()
+    scale_col = np.clip(scale_col, 0.82, 1.25)
+
+    crop = bgr[by0:by1, bx0:bx1]
+    ch = by1 - by0
+    yy = np.arange(ch, dtype=np.float32)[:, None] + by0
+    yy = np.repeat(yy, cw, axis=1)
+    dy = (anchor_col[None, :] - yy) * (1.0 / scale_col[None, :] - 1.0)
+    mapx = np.tile(np.arange(cw, dtype=np.float32)[None, :], (ch, 1))
+    mapy = (yy + dy) - by0
+    warped = cv2.remap(crop, mapx, mapy.astype(np.float32), cv2.INTER_CUBIC,
+                       borderMode=cv2.BORDER_REFLECT101)
+
+    # the mask is soft, so a plain blur of it blends warped and original 50/50
+    # inside the tooth and leaves a doubled edge; stretch it so the tooth core
+    # is fully warped and only the border feathers
+    w = np.clip((mask[by0:by1, bx0:bx1] - 0.2) / 0.55, 0, 1)
+    weight = cv2.GaussianBlur(w, (0, 0), 1.6)
+    weight = np.clip(weight, 0, 1)[..., None]
+    out = bgr.astype(np.float32)
+    out[by0:by1, bx0:bx1] += (warped.astype(np.float32)
+                              - crop.astype(np.float32)) * weight
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
