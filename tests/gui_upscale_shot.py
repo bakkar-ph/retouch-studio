@@ -72,6 +72,7 @@ def main() -> int:
             break
     app.processEvents()
     print("elapsed %.1fs done=%s" % (time.time() - t0, state["done"]), flush=True)
+    print("worker running:", w.worker.isRunning(), flush=True)
     print("final status:", w.status.text(), flush=True)
     print("views before=%s after=%s" % (w.view_before.image_size(), w.view_after.image_size()), flush=True)
     w.grab().save(os.path.join(OUT, "upscale_full_preview.png"))
@@ -79,4 +80,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        code = main()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        code = 1
+    raise SystemExit(code)
