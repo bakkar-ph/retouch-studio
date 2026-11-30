@@ -93,4 +93,26 @@ for kind, fix in (("teeth", whiten_teeth), ("eyes", clear_eye_whites)):
     print(f"{kind}: dialog grabbed {dlg.width()}x{dlg.height()} ->", shot)
     dlg.close()
 
+# --- black-and-white colourisation: the same five-candidate picker ---
+from retouch_studio.colour import Colouriser
+
+grey = cv2.cvtColor(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+colouriser = Colouriser(ROOT / "models" / "colorization_eccv16.onnx")
+ccrops, cdiffs = [], []
+for a in amounts:
+    out = colouriser.colourise(grey, a, 0.4)
+    ccrops.append(out)
+    cdiffs.append(float(np.abs(out.astype(np.float32) - grey.astype(np.float32)).mean()))
+print("colour: mean abs change per candidate:", " ".join(f"{d:.2f}" for d in cdiffs))
+print("colour: change between neighbouring candidates:",
+      " ".join(f"{float(np.abs(ccrops[i].astype(np.float32) - ccrops[i + 1].astype(np.float32)).mean()):.2f}"
+               for i in range(len(ccrops) - 1)))
+montage(grey, ccrops, "colour candidates", OUT_DIR / "colour_candidates.png")
+dlg = CandidateDialog("colour - pick one", grey, ccrops, amounts)
+dlg.show()
+app.processEvents()
+dlg.grab().save(str(OUT_DIR / "colour_dialog.png"))
+print("colour: dialog grabbed", dlg.width(), "x", dlg.height())
+dlg.close()
+
 print("done")
