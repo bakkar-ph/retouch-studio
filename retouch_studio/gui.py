@@ -18,7 +18,9 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QPushButton, QSlider, QListWidget, QFileDialog, QProgressBar,
     QComboBox, QButtonGroup, QGroupBox, QMessageBox, QCheckBox, QSplitter,
+    QScrollArea, QFrame, QSizePolicy,
 )
+from PIL import Image, ImageOps
 
 from .engine import Engine, Settings, SKIN_TONE_SWATCHES, find_models_dir
 from .reshape import FaceWarper, ReshapeSettings
@@ -27,6 +29,52 @@ from .upscale import Upscaler
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIEW_LONG_SIDE = 1200
 UPSCALE_PREVIEW_CROP = 280  # upscale preview shows a 100% crop, not the whole frame
+
+
+def load_image(path: Path):
+    """Read an image with its EXIF orientation applied.
+
+    cv2.imread ignores the EXIF orientation tag, which is why portrait shots
+    from a camera came in rotated. Pillow transposes the pixels and hands back
+    EXIF without the orientation tag, so the saved copy is upright too.
+    Returns (bgr, exif_bytes) or (None, None) when the file cannot be read.
+    """
+    try:
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode not in ("RGB", "L"):
+                im = im.convert("RGB")
+            try:
+                exif_bytes = im.getexif().tobytes() or None
+            except Exception:
+                exif_bytes = None
+            arr = np.array(im)
+        if arr.ndim == 2:
+            return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR), exif_bytes
+        return np.ascontiguousarray(arr[:, :, ::-1]), exif_bytes
+    except Exception:
+        pass
+    bgr = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if bgr is None:
+        return None, None
+    if bgr.ndim == 2:
+        bgr = cv2.cvtColor(bgr, cv2.COLOR_GRAY2BGR)
+    return bgr, None
+
+
+def save_image(path: Path, bgr: np.ndarray, exif_bytes, as_jpg: bool) -> None:
+    """Save at full quality, keeping the original EXIF."""
+    im = Image.fromarray(np.ascontiguousarray(bgr[:, :, ::-1]))
+    if as_jpg:
+        kwargs = {"quality": 100, "subsampling": 0}
+        if exif_bytes:
+            kwargs["exif"] = exif_bytes
+        im.save(path, **kwargs)
+        return
+    try:
+        im.save(path, exif=exif_bytes or b"")
+    except Exception:
+        im.save(path)
 
 
 def friendly_error(tb: str) -> str:
@@ -116,7 +164,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("رتوش ستوديو")
         self.setLayoutDirection(Qt.RightToLeft)
-        self.resize(1280, 800)
+        self._fit_to_screen()
         self.qsettings = QSettings("bakkar", "retouch-studio")
 
         model_dir = find_models_dir()
@@ -125,17 +173,34 @@ class MainWindow(QMainWindow):
         self.current_image = None  # full-res ndarray of selected file
         self.preview_bgr = None    # downscaled preview ndarray
         self.worker = None
+        self.current_exif = None
+        self.out_dir = None
 
         root = QSplitter(Qt.Horizontal)
         self.setCentralWidget(root)
 
-        # ---- left: controls ----
+        # ---- left: open buttons on top, scrollable controls, actions at the bottom ----
         controls = QWidget()
         cv = QVBoxLayout(controls)
+        cv.setContentsMargins(6, 6, 6, 6)
+        cv.setSpacing(6)
 
-        self.btn_folder = QPushButton("اختيار فولدر الصور…")
+        open_row = QHBoxLayout()
+        self.btn_open = QPushButton("فتح صورة…")
+        self.btn_open.clicked.connect(self.open_file)
+        self.btn_folder = QPushButton("فتح فولدر…")
         self.btn_folder.clicked.connect(self.pick_folder)
-        cv.addWidget(self.btn_folder)
+        open_row.addWidget(self.btn_open)
+        open_row.addWidget(self.btn_folder)
+        cv.addLayout(open_row)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        iv = QVBoxLayout(inner)
+        iv.setContentsMargins(0, 0, 0, 0)
 
         grp = QGroupBox("الريتاتش")
         g = QGridLayout(grp)
@@ -143,20 +208,23 @@ class MainWindow(QMainWindow):
         self.sld_heal = self._slider(g, 1, "إزالة الحبوب", 0, 100, 50)
         self.sld_dnb = self._slider(g, 2, "دودج وبيرن", 0, 100, 35)
         self.sld_tone = self._slider(g, 3, "توحيد لون البشرة", 0, 100, 0)
-        sw_row = QHBoxLayout()
+        sw_grid = QGridLayout()
+        sw_grid.setSpacing(2)
         self.swatch_group = QButtonGroup(self)
         self.swatches = []
         for i, (name, (L, a, b)) in enumerate(SKIN_TONE_SWATCHES):
             btn = QPushButton(name)
             btn.setCheckable(True)
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             r, gg, bb = self._lab_to_rgb(L, a, b)
             btn.setStyleSheet(f"background-color: rgb({r},{gg},{bb}); color: white; font-weight: bold;")
             self.swatch_group.addButton(btn, i)
-            sw_row.addWidget(btn)
+            sw_grid.addWidget(btn, i // 3, i % 3)
             self.swatches.append(btn)
         self.swatches[2].setChecked(True)
-        g.addLayout(sw_row, 4, 0, 1, 3)
-        cv.addWidget(grp)
+        g.addLayout(sw_grid, 4, 0, 1, 3)
+        iv.addWidget(grp)
 
         grp2 = QGroupBox("إعادة التشكيل (صفر = بدون تغيير)")
         g2 = QGridLayout(grp2)
@@ -164,7 +232,7 @@ class MainWindow(QMainWindow):
         self.sld_eyes = self._slider(g2, 1, "العيون", -100, 100, 0)
         self.sld_chin = self._slider(g2, 2, "الذقن", -100, 100, 0)
         self.sld_ears = self._slider(g2, 3, "الأذن", -100, 100, 0)
-        cv.addWidget(grp2)
+        iv.addWidget(grp2)
 
         grp3 = QGroupBox("تكبير بالذكاء الاصطناعي")
         g3 = QGridLayout(grp3)
@@ -182,45 +250,59 @@ class MainWindow(QMainWindow):
         self.cmb_factor.currentIndexChanged.connect(
             lambda i: self.lbl_up_warn.setVisible(i == 3))
         g3.addWidget(self.lbl_up_warn, 2, 0, 1, 2)
-        cv.addWidget(grp3)
+        iv.addWidget(grp3)
 
         self.chk_jpg = QCheckBox("حفظ JPG بدل PNG (PNG بدون أي فقد هو الافتراضي)")
-        cv.addWidget(self.chk_jpg)
+        iv.addWidget(self.chk_jpg)
+        iv.addStretch(1)
 
-        self.btn_preview = QPushButton("معاينة الصورة المحددة")
+        scroll.setWidget(inner)
+        cv.addWidget(scroll, 1)
+
+        act_row = QHBoxLayout()
+        self.btn_preview = QPushButton("معاينة")
         self.btn_preview.clicked.connect(self.run_preview)
-        cv.addWidget(self.btn_preview)
-        self.btn_batch = QPushButton("معالجة الفولدر كله")
+        self.btn_save = QPushButton("حفظ النتيجة…")
+        self.btn_save.clicked.connect(self.save_result)
+        self.btn_batch = QPushButton("معالجة الفولدر")
         self.btn_batch.clicked.connect(self.run_batch)
-        cv.addWidget(self.btn_batch)
+        act_row.addWidget(self.btn_preview)
+        act_row.addWidget(self.btn_save)
+        act_row.addWidget(self.btn_batch)
+        cv.addLayout(act_row)
+
+        self.lbl_out = QLabel("مكان الحفظ: تلقائي بجانب الصور")
+        self.lbl_out.setWordWrap(True)
+        cv.addWidget(self.lbl_out)
 
         self.progress = QProgressBar()
+        self.progress.setMaximumHeight(14)
         cv.addWidget(self.progress)
         self.status = QLabel("جاهز")
         self.status.setWordWrap(True)
         cv.addWidget(self.status)
-        cv.addStretch(1)
 
         # ---- right: file list + preview ----
         right = QWidget()
         rv = QVBoxLayout(right)
+        rv.setContentsMargins(6, 6, 6, 6)
         self.listw = QListWidget()
         self.listw.currentRowChanged.connect(self.load_current)
-        self.listw.setMaximumHeight(180)
+        self.listw.setMaximumHeight(150)
         rv.addWidget(self.listw)
         prev_row = QHBoxLayout()
         self.lbl_before = QLabel("قبل")
         self.lbl_after = QLabel("بعد")
         for lbl in (self.lbl_before, self.lbl_after):
             lbl.setAlignment(Qt.AlignCenter)
-            lbl.setMinimumSize(360, 360)
+            lbl.setMinimumSize(240, 240)
             lbl.setStyleSheet("background: #222; color: #888;")
             prev_row.addWidget(lbl)
         rv.addLayout(prev_row, 1)
 
         root.addWidget(controls)
         root.addWidget(right)
-        root.setSizes([420, 860])
+        root.setSizes([380, 820])
 
     # ---- helpers ----------------------------------------------------------
 
@@ -261,8 +343,20 @@ class MainWindow(QMainWindow):
         model = "swinir" if self.cmb_model.currentIndex() == 0 else "realesrgan"
         return factor, model
 
+    def _fit_to_screen(self):
+        """Open at a size that fits the laptop screen, not a fixed 1280x800."""
+        self.setMinimumSize(860, 540)
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            self.resize(1180, 740)
+            return
+        avail = screen.availableGeometry()
+        self.resize(max(860, min(1280, avail.width() - 60)),
+                    max(540, min(860, avail.height() - 60)))
+
     def set_busy(self, busy: bool, msg: str = ""):
-        for b in (self.btn_folder, self.btn_preview, self.btn_batch):
+        for b in (self.btn_open, self.btn_folder, self.btn_preview,
+                  self.btn_save, self.btn_batch):
             b.setEnabled(not busy)
         if msg:
             self.status.setText(msg)
@@ -292,18 +386,69 @@ class MainWindow(QMainWindow):
     def load_current(self, row: int):
         if row < 0 or row >= len(self.files):
             return
-        img = cv2.imread(str(self.files[row]), cv2.IMREAD_UNCHANGED)
+        img, exif = load_image(self.files[row])
         if img is None:
             self.status.setText("تعذر قراءة الصورة")
             return
-        if img.ndim == 2:
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        self.current_exif = exif
         self.current_image = img
         h, w = img.shape[:2]
         scale = min(1.0, PREVIEW_LONG_SIDE / max(h, w))
         self.preview_bgr = cv2.resize(img, (int(w * scale), int(h * scale))) if scale < 1 else img.copy()
         self._show(self.preview_bgr, self.lbl_before)
         self.lbl_after.setText("بعد")
+
+    def open_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "فتح صورة", str(Path.home()),
+            "صور (*.jpg *.jpeg *.png *.tif *.tiff *.webp *.bmp)")
+        if not path:
+            return
+        self.files = [Path(path)]
+        self.listw.clear()
+        self.listw.addItem(self.files[0].name)
+        self.listw.setCurrentRow(0)
+
+    def _ask_out_dir(self, default: Path):
+        start = self.out_dir or default
+        chosen = QFileDialog.getExistingDirectory(self, "مكان حفظ الصور", str(start))
+        if not chosen:
+            return None
+        self.out_dir = Path(chosen)
+        self.lbl_out.setText(f"مكان الحفظ: {self.out_dir}")
+        return self.out_dir
+
+    def save_result(self):
+        """Process the selected photo at full resolution and save it to disk."""
+        if self.current_image is None or not self.files:
+            self.status.setText("افتح صورة الأول")
+            return
+        out_dir = self._ask_out_dir(self.files[0].parent)
+        if out_dir is None:
+            return
+        settings, reshape = self.settings(), self.reshape()
+        factor, model = self.upscale_cfg()
+        as_jpg = self.chk_jpg.isChecked()
+        src = self.current_image
+        exif = self.current_exif
+        suffix = ".jpg" if as_jpg else ".png"
+        dst = out_dir / f"{self.files[0].stem}_retouched{suffix}"
+
+        def fn(progress):
+            out = self.pipe.run_full(src, settings, reshape, factor, model, progress=progress)
+            save_image(dst, out, exif, as_jpg)
+            return dst
+
+        self.set_busy(True, "جاري المعالجة والحفظ…")
+        self.worker = Worker(fn)
+        self.worker.progress.connect(lambda m: self.status.setText(m))
+        self.worker.done.connect(self._save_done)
+        self.worker.failed.connect(self._failed)
+        self.worker.start()
+
+    def _save_done(self, dst: Path):
+        self.set_busy(False, f"اتحفظت: {dst.name}\n{dst.parent}")
+        self._warn_skipped()
 
     def run_preview(self):
         if self.preview_bgr is None:
@@ -358,8 +503,8 @@ class MainWindow(QMainWindow):
         settings, reshape = self.settings(), self.reshape()
         factor, model = self.upscale_cfg()
         as_jpg = self.chk_jpg.isChecked()
-        out_dir = self.files[0].parent / "retouched"
-        out_dir.mkdir(exist_ok=True)
+        out_dir = self.out_dir or (self.files[0].parent / "retouched")
+        out_dir.mkdir(parents=True, exist_ok=True)
         files = list(self.files)
         self.progress.setMaximum(len(files))
         self.progress.setValue(0)
@@ -368,16 +513,13 @@ class MainWindow(QMainWindow):
             done, failed = 0, []
             for i, p in enumerate(files, 1):
                 try:
-                    img = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+                    img, exif = load_image(p)
                     if img is None:
                         failed.append(p.name)
                         continue
-                    if img.ndim == 2:
-                        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
                     out = self.pipe.run_full(img, settings, reshape, factor, model, progress=progress)
                     suffix = ".jpg" if as_jpg else ".png"
-                    params = [cv2.IMWRITE_JPEG_QUALITY, 100] if as_jpg else []
-                    cv2.imwrite(str(out_dir / (p.stem + suffix)), out, params)
+                    save_image(out_dir / (p.stem + suffix), out, exif, as_jpg)
                     done += 1
                 except Exception:
                     failed.append(p.name)
