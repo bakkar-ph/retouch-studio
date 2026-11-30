@@ -603,12 +603,19 @@ class MainWindow(QMainWindow):
         factor, model = self.upscale_cfg()
         src = self.preview_bgr.copy()
 
+        self._preview_factor = factor
+        self._preview_region = None
         if factor > 1:
-            # upscale preview: 100% crop so it finishes quickly
+            # Upscale preview: one region, shown before and after, so the result
+            # reads as real detail instead of a zoom. The saved file is always
+            # the whole photo.
             h, w = src.shape[:2]
             side = min(UPSCALE_PREVIEW_CROP, h, w)
             y, x = (h - side) // 2, (w - side) // 2
-            src = src[y:y + side, x:x + side]
+            region = src[y:y + side, x:x + side]
+            self._preview_region = region.copy()
+            self.view_before.set_image(region)
+            src = region
 
         def fn(progress):
             return self.pipe.run_full(src, settings, reshape, factor, model, progress=progress)
@@ -623,12 +630,16 @@ class MainWindow(QMainWindow):
     def _preview_done(self, out):
         self._show(out, self.view_after)
         self.fit_views()
-        cropped = self.view_after.image_size() != self.view_before.image_size()
         self.set_busy(False, "المعاينة جاهزة")
-        if cropped:
-            # the upscale preview is a 100% crop on purpose: say so, or it looks
-            # like the app cropped the photo
-            self.status.setText("المعاينة بتكبير: الجزء ده من الصورة بس، والملف المحفوظ كامل")
+        factor = getattr(self, "_preview_factor", 1)
+        region = getattr(self, "_preview_region", None)
+        if factor > 1 and region is not None and self.current_image is not None:
+            rh, rw = region.shape[:2]
+            oh, ow = out.shape[:2]
+            fh, fw = self.current_image.shape[:2]
+            self.status.setText(
+                f"المعاينة: نفس المنطقة {rw}×{rh} قبل وبعد التكبير ×{factor} = {ow}×{oh}، "
+                f"والملف النهائي {fw * factor}×{fh * factor}")
         self._warn_skipped()
 
     def _failed(self, tb: str):

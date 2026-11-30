@@ -124,11 +124,57 @@ class Engine:
 
     # ---- stage helpers -----------------------------------------------------
 
+    # The detector crop is a square around the face centre. On a real portrait
+    # that square stops above the chin and never reaches the jaw, the neck or a
+    # beard, so the smoothing pass simply never sees them. Grow the box, mostly
+    # downwards, before anything is processed.
+    PAD_TOP = 0.04
+    PAD_SIDE = 0.06
+    PAD_BOTTOM = 0.22
+
+    def _pad_boxes(self, boxes, rgb: np.ndarray):
+        h, w = rgb.shape[:2]
+        out = []
+        for left, top, right, bottom in boxes:
+            bw, bh = right - left, bottom - top
+            out.append((
+                max(0, int(left - bw * self.PAD_SIDE)),
+                max(0, int(top - bh * self.PAD_TOP)),
+                min(w, int(right + bw * self.PAD_SIDE)),
+                min(h, int(bottom + bh * self.PAD_BOTTOM)),
+            ))
+        return out
+
     def _detect(self, rgb: np.ndarray):
         self._load("face_detector_model", "face_detector.onnx")
         self._sync_helper()
         faces = [d.as_dict() for d in self._helper._detect_faces(rgb)]
-        return get_crop_bbox(faces, min_score=0.5)
+        return self._pad_boxes(get_crop_bbox(faces, min_score=0.5), rgb)
+
+    @staticmethod
+    def _widen_lower_face(mask: np.ndarray, bgr: np.ndarray, boxes) -> np.ndarray:
+        """Let the skin mask reach the chin and the skin under a beard.
+
+        The colour mask scores beard and shadowed chin near zero, so dodge &
+        burn, tone and texture skipped that whole area. Inside the lower part of
+        each face box, add pixels that look like skin in YCrCb, and keep them out
+        where the image has hair-like high frequency, so beard strands and
+        stubble are never smoothed.
+        """
+        if not boxes:
+            return mask
+        ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb).astype(np.int16)
+        cr, cb = ycc[..., 1], ycc[..., 2]
+        skin = ((cr > 133) & (cr < 180) & (cb > 77) & (cb < 127)).astype(np.float32)
+        grey = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        hair = np.clip(np.abs(grey - cv2.GaussianBlur(grey, (0, 0), 2.0)) / 16.0, 0.0, 1.0)
+        soft_skin = cv2.GaussianBlur(skin * (1.0 - hair), (0, 0), 2.0)
+        h, w = mask.shape[:2]
+        band = np.zeros_like(mask)
+        for left, top, right, bottom in boxes:
+            y0 = max(0, int(top + 0.55 * (bottom - top)))
+            band[y0:min(h, bottom), max(0, left):min(w, right)] = 1.0
+        return np.maximum(mask, band * soft_skin * 0.85)
 
     def _heal_roi(self, roi_rgb: np.ndarray) -> np.ndarray:
         self._load("local_detection_model", "local_detection.onnx")
@@ -342,6 +388,10 @@ class Engine:
             try:
                 for i, (rgb, bgr_out) in enumerate(zip(rgbs, outs)):
                     mask = self._skin_mask(rgb)
+                    face_boxes = rois_per_image[i] and [tblr for _, tblr in rois_per_image[i]]
+                    mask = self._widen_lower_face(
+                        mask, rgb[:, :, ::-1],
+                        [(l, t, r, b) for (t, b, l, r) in (face_boxes or [])])
                     if s.dnb > 0.01:
                         bgr_out = self._dnb(bgr_out, mask, s.dnb)
                     if s.skin_tone > 0.01:
