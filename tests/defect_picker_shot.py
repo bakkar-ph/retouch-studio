@@ -93,6 +93,26 @@ for kind, fix in (("teeth", whiten_teeth), ("eyes", clear_eye_whites)):
     print(f"{kind}: dialog grabbed {dlg.width()}x{dlg.height()} ->", shot)
     dlg.close()
 
+# --- tooth reconstruction: the same five-candidate picker ---
+from retouch_studio.teeth import reconstruct as reconstruct_teeth, tooth_report
+
+x0, y0, x1, y1 = region_box(bgr, pts, "teeth")
+tbefore = bgr[y0:y1, x0:x1].copy()
+tcrops, tdiffs = [], []
+for a in amounts:
+    fixed = reconstruct_teeth(bgr, pts, a)[y0:y1, x0:x1]
+    tcrops.append(fixed.copy())
+    tdiffs.append(float(np.abs(fixed.astype(np.float32) - tbefore.astype(np.float32)).mean()))
+print("teeth_restore: report", tooth_report(bgr, pts))
+print("teeth_restore: mean abs change per candidate:", " ".join(f"{d:.2f}" for d in tdiffs))
+montage(tbefore, tcrops, "teeth restoration candidates", OUT_DIR / "teeth_restore_candidates.png")
+dlg = CandidateDialog("teeth - pick one", tbefore, tcrops, amounts)
+dlg.show()
+app.processEvents()
+dlg.grab().save(str(OUT_DIR / "teeth_restore_dialog.png"))
+print("teeth_restore: dialog grabbed", dlg.width(), "x", dlg.height())
+dlg.close()
+
 # --- black-and-white colourisation: the same five-candidate picker ---
 from retouch_studio.colour import Colouriser
 

@@ -35,6 +35,7 @@ from .chin import lift_fold
 from .clothes import smooth_clothes
 from .oldphoto import restore as restore_old
 from .colour import Colouriser
+from .teeth import reconstruct as reconstruct_teeth
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIEW_LONG_SIDE = 2000
@@ -336,7 +337,7 @@ class Pipeline:
                  upscale: int, upscale_model: str, progress=None,
                  keep_loaded: bool = False, defects=None, clothes: float = 0.0,
                  old_photo: float = 0.0, colour: float = 0.0,
-                 colour_warmth: float = 0.0) -> np.ndarray:
+                 colour_warmth: float = 0.0, teeth: float = 0.0) -> np.ndarray:
         if old_photo > 0:
             if progress:
                 progress("ترميم الصورة القديمة")
@@ -347,13 +348,17 @@ class Pipeline:
             bgr = self.colouriser.colourise(bgr, colour, colour_warmth)
         out = self.engine.process(bgr, settings, progress=progress, keep_loaded=keep_loaded)
         self.last_skipped = list(self.engine.skipped)
-        if (defects is not None and defects.active()) or clothes > 0:
+        if teeth > 0 or (defects is not None and defects.active()) or clothes > 0:
             if progress:
                 progress("معالجة العيوب والملابس")
             pts = self.face_landmarks(out)
             if pts is not None:
                 if defects is not None and defects.active():
                     out = apply_defects(out, pts, defects)
+                if teeth > 0:
+                    if progress:
+                        progress("ترميم الأسنان")
+                    out = reconstruct_teeth(out, pts, teeth)
                 if clothes > 0:
                     out = smooth_clothes(out, pts, clothes)
         if reshape.active():
@@ -385,6 +390,7 @@ class MainWindow(QMainWindow):
         self.defect_choice = DefectChoice()
         self.old_amount = 0.0
         self.colour_amount = 0.0
+        self.teeth_amount = 0.0
 
         root = QSplitter(Qt.Horizontal)
         self.setCentralWidget(root)
@@ -454,13 +460,18 @@ class MainWindow(QMainWindow):
         self.btn_old = QPushButton("ترميم صورة قديمة…")
         self.btn_old.setToolTip("بشيل الاصفرار والبهتان والتراب من الصور القديمة، 5 درجات")
         self.btn_old.clicked.connect(lambda: self.pick_candidates("old"))
+        self.btn_teeth_restore = QPushButton("ترميم الأسنان…")
+        self.btn_teeth_restore.setToolTip(
+            "بيسدّ التسوس والكسر الصغير في الضرس ويساوي أطوال الأسنان، 5 درجات")
+        self.btn_teeth_restore.clicked.connect(lambda: self.pick_candidates("teeth_restore"))
         gd.addWidget(self.btn_teeth, 0, 0)
         gd.addWidget(self.btn_eyes, 0, 1)
         gd.addWidget(self.btn_chin, 1, 0)
         gd.addWidget(self.btn_old, 1, 1)
+        gd.addWidget(self.btn_teeth_restore, 2, 0, 1, 2)
         self.lbl_defects = QLabel("الأسنان: بدون — العيون: بدون — الذقن: بدون")
         self.lbl_defects.setWordWrap(True)
-        gd.addWidget(self.lbl_defects, 2, 0, 1, 2)
+        gd.addWidget(self.lbl_defects, 3, 0, 1, 2)
         iv.addWidget(grp_d)
 
         grp_c = QGroupBox("تلوين صورة أبيض وأسود")
@@ -745,7 +756,8 @@ class MainWindow(QMainWindow):
                                      clothes=self.sld_clothes.value() / 100.0,
                                      old_photo=self.old_amount,
                                      colour=self.colour_amount,
-                                     colour_warmth=self.sld_warm.value() / 100.0)
+                                     colour_warmth=self.sld_warm.value() / 100.0,
+                                     teeth=self.teeth_amount)
             save_image(dst, out, exif, as_jpg)
             return dst
 
@@ -832,6 +844,9 @@ class MainWindow(QMainWindow):
                 return
             crops = [colouriser.colourise(base, a, warm)[y0:y1, x0:x1].copy()
                      for a in amounts]
+        elif kind == "teeth_restore":
+            crops = [reconstruct_teeth(base, pts, a)[y0:y1, x0:x1].copy()
+                     for a in amounts]
         elif kind == "old":
             crops = [restore_old(base, a)[y0:y1, x0:x1].copy() for a in amounts]
         else:
@@ -842,12 +857,16 @@ class MainWindow(QMainWindow):
                  "eyes": "تبييض العيون — اختار من 5",
                  "chin": "الذقن المزدوج — اختار من 5",
                  "old": "ترميم صورة قديمة — اختار من 5",
-                 "colour": "تلوين صورة أبيض وأسود — اختار من 5"}[kind]
+                 "colour": "تلوين صورة أبيض وأسود — اختار من 5",
+                 "teeth_restore": "ترميم الأسنان — اختار من 5"}[kind]
         dlg = CandidateDialog(title, before, crops, amounts, self)
         if dlg.exec() != QDialog.Accepted:
             self.status.setText("زي ما هي، مفيش تغيير")
             return
-        if kind == "colour":
+        if kind == "teeth_restore":
+            self.teeth_amount = dlg.chosen
+            self._refresh_teeth_preview(pts)
+        elif kind == "colour":
             self.colour_amount = dlg.chosen
             self._syncing = True
             self.sld_colour.setValue(int(round(dlg.chosen * 100)))
@@ -865,6 +884,22 @@ class MainWindow(QMainWindow):
         else:
             self.status.setText(
                 "دي معاينة العيوب بس — اضغط «معاينة» تشوف الصورة كاملة بكل الإعدادات")
+
+    def _refresh_teeth_preview(self, pts=None):
+        """Show the picked tooth reconstruction on the preview at once."""
+        if self.preview_bgr is None:
+            return
+        if self.teeth_amount <= 0:
+            self.view_after.set_image(self.preview_bgr)
+            return
+        if pts is None:
+            pts = self._defect_pts()
+        if pts is None:
+            return
+        self._show(reconstruct_teeth(self.preview_bgr, pts, self.teeth_amount),
+                   self.view_after)
+        self.status.setText(
+            "دي معاينة ترميم الأسنان بس — اضغط «معاينة» تشوف الصورة كاملة بكل الإعدادات")
 
     def _colour_slider_moved(self, _value=None):
         """A colour slider moved: retint the preview without re-running the pipeline."""
@@ -961,7 +996,8 @@ class MainWindow(QMainWindow):
                                       clothes=self.sld_clothes.value() / 100.0,
                                       old_photo=self.old_amount,
                                       colour=self.colour_amount,
-                                      colour_warmth=self.sld_warm.value() / 100.0)
+                                      colour_warmth=self.sld_warm.value() / 100.0,
+                                      teeth=self.teeth_amount)
 
         self.set_busy(True, msg)
         self.worker = Worker(fn)
@@ -1066,7 +1102,8 @@ class MainWindow(QMainWindow):
                                              clothes=self.sld_clothes.value() / 100.0,
                                              old_photo=self.old_amount,
                                              colour=self.colour_amount,
-                                             colour_warmth=self.sld_warm.value() / 100.0)
+                                             colour_warmth=self.sld_warm.value() / 100.0,
+                                             teeth=self.teeth_amount)
                     suffix = ".jpg" if as_jpg else ".png"
                     save_image(out_dir / (p.stem + suffix), out, exif, as_jpg)
                     done += 1
