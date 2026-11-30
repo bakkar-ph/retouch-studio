@@ -23,7 +23,8 @@ MODEL_NAME = "colorization_eccv16.onnx"
 
 
 class Colouriser:
-    def __init__(self, model_path: str | Path):
+    def __init__(self, model_path: str | Path, model_dir: str | Path | None = None):
+        self.model_dir = model_dir
         import onnxruntime as ort
         opts = ort.SessionOptions()
         opts.enable_mem_pattern = False
@@ -56,11 +57,26 @@ class Colouriser:
         out = cv2.cvtColor(np.concatenate([L[:, :, None], ab], axis=2), cv2.COLOR_LAB2BGR)
         out = np.clip(out * 255.0, 0, 255).astype(np.uint8)
         if fix_skin:
-            out = self._fix_skin(out)
+            out = self._fix_skin(out, self._skin_mask(bgr))
         return out
 
+    def _skin_mask(self, bgr: np.ndarray):
+        """Face and body skin from the person segmenter, or None without it.
+
+        The colour model's worst habit is a magenta cast on skin, and the shadow
+        side of a face is where it shows. A colour-range test misses exactly
+        those shadowed pixels; the segmenter labels them as skin anyway.
+        """
+        if self.model_dir is None:
+            return None
+        try:
+            from .clothes import skin_confidence
+            return skin_confidence(bgr, self.model_dir)
+        except Exception:
+            return None
+
     @staticmethod
-    def _fix_skin(bgr: np.ndarray) -> np.ndarray:
+    def _fix_skin(bgr: np.ndarray, skin=None) -> np.ndarray:
         """Pull the a channel back toward real skin where the frame is skin-toned.
 
         The ECCV16 model predicts a very high a on faces, which reads as magenta.
@@ -68,11 +84,16 @@ class Colouriser:
         alone, and only a and b move, so brightness and detail are unchanged.
         """
         lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-        ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
-        mask = cv2.inRange(ycc, (0, 133, 77), (255, 180, 135))
-        mask = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 6)[..., None]
-        a = (lab[:, :, 1] - 128.0) * (1.0 - mask[:, :, 0] * 0.55)
-        b = (lab[:, :, 2] - 128.0) + mask[:, :, 0] * 6.0
+        if skin is not None:
+            m = np.clip(skin.astype(np.float32), 0, 1)
+            m = cv2.GaussianBlur(m, (0, 0), 3.0)
+        else:
+            ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+            m = cv2.inRange(ycc, (0, 133, 77), (255, 180, 135)).astype(np.float32) / 255.0
+            m = cv2.GaussianBlur(m, (0, 0), 6.0)
+        mask = m[..., None]
+        a = (lab[:, :, 1] - 128.0) * (1.0 - mask[:, :, 0] * 0.62)
+        b = (lab[:, :, 2] - 128.0) + mask[:, :, 0] * 7.0
         lab[:, :, 1] = np.clip(a + 128.0, 0, 255)
         lab[:, :, 2] = np.clip(b + 128.0, 0, 255)
         return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)

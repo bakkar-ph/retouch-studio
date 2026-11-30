@@ -56,6 +56,26 @@ def _segmenter(model_dir):
     return seg
 
 
+def skin_confidence(bgr, model_dir):
+    """Face-skin + body-skin confidence from the segmenter, or None."""
+    seg = _segmenter(model_dir)
+    if seg is None:
+        return None
+    import mediapipe as mp
+    img = mp.Image(image_format=mp.ImageFormat.SRGB,
+                   data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    res = seg.segment(img)
+    if not res.confidence_masks or len(res.confidence_masks) < 4:
+        return None
+    out = None
+    for idx in (2, 3):          # body-skin, face-skin
+        conf = np.asarray(res.confidence_masks[idx].numpy_view())
+        if conf.ndim == 3:
+            conf = conf[..., 0]
+        out = conf.astype(np.float32) if out is None else np.maximum(out, conf.astype(np.float32))
+    return np.clip(out, 0, 1)
+
+
 def clothes_confidence(bgr, model_dir):
     """Per-pixel clothes confidence from the segmenter, or None."""
     seg = _segmenter(model_dir)

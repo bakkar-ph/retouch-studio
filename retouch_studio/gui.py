@@ -37,6 +37,8 @@ from .oldphoto import restore as restore_old
 from .colour import Colouriser
 from .teeth import reconstruct as reconstruct_teeth
 
+COLOUR_ENABLED = False   # colourisation is not shipped, see MainWindow.__init__
+
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIEW_LONG_SIDE = 2000
 UPSCALE_PREVIEW_CROP = 280  # upscale preview shows a 100% crop, not the whole frame
@@ -475,7 +477,12 @@ class MainWindow(QMainWindow):
         gd.addWidget(self.lbl_defects, 3, 0, 1, 2)
         iv.addWidget(grp_d)
 
+        # Colourisation is deliberately NOT shipped: on the test photos the
+        # model still puts a painted magenta cast on faces and invents strong
+        # colours in the background. The code and the picker stay, the section
+        # stays hidden until the result is clean enough to put in front of him.
         grp_c = QGroupBox("تلوين صورة أبيض وأسود")
+        grp_c.setVisible(COLOUR_ENABLED)
         gc = QGridLayout(grp_c)
         self.btn_colour = QPushButton("تلوين الصورة…")
         self.btn_colour.setToolTip("5 درجات تلوين، تختار اللي يعجبك وتشوفه على الصورة")
