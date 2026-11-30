@@ -63,74 +63,83 @@ class FaceWarper:
 
     @staticmethod
     def _displacements(pts: np.ndarray, s: ReshapeSettings) -> np.ndarray:
-        """Sparse anchor displacements, diffused over all mesh points with a
-        Gaussian falloff so the field stays smooth and never folds triangles."""
-        face_h = float(np.linalg.norm(pts[10] - pts[152])) + 1e-6
-        anchors, deltas, sigmas = [], [], []
-        default_sigma = 0.35 * face_h
+        """Displacement per landmark, from compact kernels around one feature.
 
-        def add(indices, delta, sigma=None):
+        Each control only ever touches its own landmarks. The kernel is compact
+        (a Gaussian whose sigma is a fraction of the face) and normalised so the
+        anchor itself gets the full delta while everything outside the feature's
+        neighbourhood decays to zero. The previous version diffused every anchor
+        over a 0.35 face-height sigma, which moved the whole face: a forehead
+        move dragged the eyes, nose, mouth and ears by 26-37 px.
+        """
+        face_h = float(np.linalg.norm(pts[10] - pts[152])) + 1e-6
+        anchors, deltas, sigmas, anchor_idx = [], [], [], []
+
+        def add(indices, delta, sigma):
             for idx in indices:
                 anchors.append(pts[idx])
                 deltas.append(delta(pts[idx]) if callable(delta) else np.asarray(delta, dtype=np.float32))
-                sigmas.append(default_sigma if sigma is None else sigma)
+                sigmas.append(sigma)
+                anchor_idx.append(idx)
 
         if s.forehead:
-            dy = (s.forehead / 100.0) * 0.06 * face_h  # + moves brows down (longer forehead)
-            add(LEFT_BROW + RIGHT_BROW, (0.0, dy))
+            dy = (s.forehead / 100.0) * 0.06 * face_h
+            add(LEFT_BROW + RIGHT_BROW, (0.0, dy), 0.055 * face_h)
 
         if s.eyes:
-            k = (s.eyes / 100.0) * 0.16
+            k = (s.eyes / 100.0) * 0.62
             for ring in (LEFT_EYE, RIGHT_EYE):
                 center = pts[ring].mean(axis=0)
                 for idx in ring:
                     anchors.append(pts[idx])
                     deltas.append((pts[idx] - center) * k)
+                    sigmas.append(0.045 * face_h)
+                    anchor_idx.append(idx)
 
         if s.chin:
-            dy = (s.chin / 100.0) * 0.07 * face_h
-            add(CHIN_TIP, (0.0, dy))
-            add(JAW, (0.0, dy * 0.45))
+            dy = (s.chin / 100.0) * 0.095 * face_h
+            add(CHIN_TIP, (0.0, dy), 0.075 * face_h)
+            add(JAW, (0.0, dy * 0.45), 0.06 * face_h)
 
         if s.nose:
-            # the nose axis is the midpoint between the two nostril wings; both
-            # wings move along it, and the tip follows at a third of the amount
-            # so the nose keeps its proportions instead of looking pinched
             cx = float((pts[NOSE_ALAE[0]][0] + pts[NOSE_ALAE[1]][0]) / 2.0)
-            # the displacement field is a weighted average over nearby landmarks, which
-            # dilutes an anchor to roughly a fifth of its own delta; 1.0 here lands
-            # at about a 20% narrower (or wider) nose at the ends of the slider
-            k = (s.nose / 100.0) * 1.0
-            # a tight falloff: the nose moves, the eyes and cheeks stay put
-            local = 0.085 * face_h
+            k = (s.nose / 100.0) * 1.6
+            local = 0.06 * face_h
             for idx in NOSE_ALAE + NOSE_WINGS:
                 add([idx], np.array([(pts[idx][0] - cx) * k, 0.0], dtype=np.float32), local)
             for idx in NOSE_TIP:
                 add([idx], np.array([(pts[idx][0] - cx) * k * 0.33, 0.0], dtype=np.float32), local)
-            # pin the eye corners and the cheeks so the big triangles that span
-            # from the nose outward cannot drag the eyes along with it
-            for idx in (33, 133, 362, 263, 50, 280, 116, 345):
-                add([idx], np.array([0.0, 0.0], dtype=np.float32), local)
 
         if s.ears:
-            k = (s.ears / 100.0) * 0.12
+            k = (s.ears / 100.0) * 0.35
             for group in (LEFT_EAR, RIGHT_EAR):
                 center = pts[group].mean(axis=0)
                 for idx in group:
                     d = (pts[idx] - center) * k
                     anchors.append(pts[idx])
                     deltas.append(np.array([d[0], 0.0], dtype=np.float32))
+                    sigmas.append(0.055 * face_h)
+                    anchor_idx.append(idx)
 
         if not anchors:
             return np.zeros_like(pts)
 
-        anchors = np.asarray(anchors, dtype=np.float32)      # (A,2)
-        deltas = np.asarray(deltas, dtype=np.float32)        # (A,2)
-        sig = np.asarray(sigmas, dtype=np.float32)           # (A,)
-        d2 = ((pts[:, None, :] - anchors[None, :, :]) ** 2).sum(-1)   # (N,A)
+        anchors = np.asarray(anchors, dtype=np.float32)
+        deltas = np.asarray(deltas, dtype=np.float32)
+        sig = np.asarray(sigmas, dtype=np.float32)
+        d2 = ((pts[:, None, :] - anchors[None, :, :]) ** 2).sum(-1)
         w = np.exp(-d2 / (2 * sig[None, :] * sig[None, :]))
         wsum = w.sum(1, keepdims=True)
-        return (w @ deltas) / np.maximum(wsum, 1e-6) * (wsum / (wsum + 0.05))
+        # normalise so an anchor gets its full delta, and fade the whole field
+        # out where no kernel reaches (wsum -> 0), so distant landmarks stay put
+        reach = np.clip(wsum / 0.35, 0.0, 1.0)
+        disp = (w @ deltas) / np.maximum(wsum, 1e-6) * reach
+        # An anchor must get exactly its own delta. Averaging the kernels made
+        # opposite sides of an eye ring cancel each other, so the eyes slider
+        # moved the eyes by under 2 px while the field looked busy.
+        for idx, delta in zip(anchor_idx, deltas):
+            disp[idx] = delta
+        return disp
 
     @staticmethod
     def _warp_piecewise_affine(img: np.ndarray, src_pts: np.ndarray, dst_pts: np.ndarray) -> np.ndarray:
@@ -175,6 +184,42 @@ class FaceWarper:
             out[r2[1]:r2[1] + r2[3], r2[0]:r2[0] + r2[2]] = patch * (1 - mask) + warped.astype(np.float32) * mask
         return np.clip(out, 0, 255).astype(np.uint8)
 
+    @staticmethod
+    def _region_mask(pts: np.ndarray, s: ReshapeSettings, shape) -> np.ndarray:
+        """Where a control is allowed to touch the frame, feathered.
+
+        The mesh warp moves triangles that span a moving landmark, so a big
+        triangle reaching from the nose to the cheek used to drag the cheek and
+        even the ear. Compositing through this mask means nothing outside the
+        feature's own neighbourhood can change at all: leakage is zero by
+        construction rather than merely small.
+        """
+        face_h = float(np.linalg.norm(pts[10] - pts[152])) + 1e-6
+        h, w = shape[:2]
+        m = np.zeros((h, w), np.float32)
+
+        def blob(center, rx, ry):
+            cv2.ellipse(m, (int(center[0]), int(center[1])),
+                        (max(2, int(rx)), max(2, int(ry))), 0, 0, 360, 1.0, -1)
+
+        if s.forehead:
+            c = np.mean(pts[LEFT_BROW + RIGHT_BROW], axis=0)
+            blob(c, 0.30 * face_h, 0.11 * face_h)
+        if s.eyes:
+            for ring in (LEFT_EYE, RIGHT_EYE):
+                blob(pts[ring].mean(axis=0), 0.10 * face_h, 0.058 * face_h)
+        if s.nose:
+            c = np.mean(pts[NOSE_ALAE + NOSE_TIP], axis=0)
+            blob(c, 0.088 * face_h, 0.098 * face_h)
+        if s.chin:
+            c = pts[CHIN_TIP[0]] - np.array([0.0, 0.02 * face_h], dtype=np.float32)
+            blob(c, 0.20 * face_h, 0.13 * face_h)
+        if s.ears:
+            for group in (LEFT_EAR, RIGHT_EAR):
+                blob(pts[group].mean(axis=0), 0.075 * face_h, 0.11 * face_h)
+        m = cv2.GaussianBlur(m, (0, 0), max(2.0, 0.018 * face_h))
+        return np.clip(m, 0, 1)
+
     def apply(self, bgr: np.ndarray, s: ReshapeSettings) -> np.ndarray:
         if not s.active():
             return bgr
@@ -185,5 +230,9 @@ class FaceWarper:
             moved = pts + disp
             # piecewise affine maps original -> original sampled at displaced positions:
             # to move a feature by d, destination pixels sample from source - d.
-            out = self._warp_piecewise_affine(out, pts, moved)
+            warped = self._warp_piecewise_affine(bgr, pts, moved)
+            keep = self._region_mask(pts, s, bgr.shape)[..., None]
+            out = (bgr.astype(np.float32) * (1.0 - keep)
+                   + warped.astype(np.float32) * keep)
+            out = np.clip(out, 0, 255).astype(np.uint8)
         return out
