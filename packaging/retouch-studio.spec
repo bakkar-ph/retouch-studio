@@ -9,7 +9,9 @@ MODELS = ROOT / "models"
 datas = [(str(MODELS), "models")]
 
 a = Analysis(
-    [str(ROOT / "retouch_studio" / "gui.py")],
+    # packaging/entry.py imports retouch_studio.gui as a package module; pointing
+    # PyInstaller at gui.py itself breaks its relative imports at start-up.
+    [str(ROOT / "packaging" / "entry.py")],
     pathex=[str(ROOT)],
     binaries=[],
     datas=datas,

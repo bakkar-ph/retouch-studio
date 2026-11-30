@@ -286,9 +286,17 @@ class Engine:
 
 
 def find_models_dir() -> Path:
-    """models/ next to the exe (frozen) or next to the package (dev)."""
+    """models/ in the frozen bundle or next to the package (dev).
+
+    PyInstaller 6 puts bundled data under ``_internal`` (``sys._MEIPASS``), not
+    next to the exe, so check that first and fall back to the exe folder.
+    """
     if getattr(sys, "frozen", False):
-        base = Path(sys.executable).parent
-    else:
-        base = Path(__file__).resolve().parent.parent
-    return base / "models"
+        bases = [Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)),
+                 Path(sys.executable).parent]
+        for base in bases:
+            candidate = base / "models"
+            if candidate.is_dir():
+                return candidate
+        return bases[0] / "models"
+    return Path(__file__).resolve().parent.parent / "models"

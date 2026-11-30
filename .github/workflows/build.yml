@@ -33,6 +33,15 @@ jobs:
       - name: Build app
         run: pyinstaller packaging/retouch-studio.spec --noconfirm
 
+      - name: Smoke test the packaged app
+        shell: pwsh
+        run: |
+          $env:RS_SELFTEST_OUT = "$PWD\selftest.txt"
+          $p = Start-Process -FilePath "dist\RetouchStudio\RetouchStudio.exe" -ArgumentList "--selftest" -Wait -PassThru
+          if (Test-Path $env:RS_SELFTEST_OUT) { Get-Content $env:RS_SELFTEST_OUT }
+          else { Write-Host "no selftest report written" }
+          if ($p.ExitCode -ne 0) { throw "Packaged app failed its start-up self-test (exit $($p.ExitCode))" }
+
       - name: Install NSIS
         run: choco install nsis -y
 
@@ -52,8 +61,8 @@ jobs:
       - name: Create pre-release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: Retouch Studio v0.1.0
+          tag_name: v0.1.1
+          name: Retouch Studio v0.1.1
           prerelease: true
           files: |
             RetouchStudio-Setup.exe
