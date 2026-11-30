@@ -281,6 +281,8 @@ class MainWindow(QMainWindow):
         self.sld_heal = self._slider(g, 1, "إزالة الحبوب", 0, 100, 50)
         self.sld_dnb = self._slider(g, 2, "دودج وبيرن", 0, 100, 35)
         self.sld_tone = self._slider(g, 3, "توحيد لون البشرة", 0, 100, 0)
+        self.sld_texture = self._slider(g, 4, "نسيج البشرة", 0, 100, 30)
+        self.sld_texture.setToolTip("يعيد ملمس البشرة والمسام، خصوصًا لو الصورة ناعمة أو الجودة مش واضحة")
         sw_grid = QGridLayout()
         sw_grid.setSpacing(2)
         self.swatch_group = QButtonGroup(self)
@@ -296,7 +298,7 @@ class MainWindow(QMainWindow):
             sw_grid.addWidget(btn, i // 3, i % 3)
             self.swatches.append(btn)
         self.swatches[2].setChecked(True)
-        g.addLayout(sw_grid, 4, 0, 1, 3)
+        g.addLayout(sw_grid, 5, 0, 1, 3)
         iv.addWidget(grp)
 
         grp2 = QGroupBox("إعادة التشكيل (صفر = بدون تغيير)")
@@ -422,6 +424,7 @@ class MainWindow(QMainWindow):
             dnb=self.sld_dnb.value() / 100,
             skin_tone=self.sld_tone.value() / 100,
             skin_tone_index=self.swatch_group.checkedId() if self.swatch_group.checkedId() >= 0 else 2,
+            skin_texture=self.sld_texture.value() / 100,
         )
 
     def reshape(self) -> ReshapeSettings:

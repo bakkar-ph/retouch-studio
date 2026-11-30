@@ -25,6 +25,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dnb", type=float, default=0.35)
     p.add_argument("--skin-tone", type=float, default=0.0)
     p.add_argument("--skin-tone-index", type=int, default=2)
+    p.add_argument("--skin-texture", type=float, default=0.30,
+                   help="0..1 pore/texture restoration on skin (0 = off)")
     p.add_argument("--forehead", type=int, default=0, help="reshape -100..100")
     p.add_argument("--eyes", type=int, default=0, help="reshape -100..100")
     p.add_argument("--chin", type=int, default=0, help="reshape -100..100")
@@ -48,6 +50,7 @@ def _settings(a) -> Settings:
         dnb=max(0.0, min(1.0, a.dnb)),
         skin_tone=max(0.0, min(1.0, a.skin_tone)),
         skin_tone_index=a.skin_tone_index,
+        skin_texture=max(0.0, min(1.0, a.skin_texture)),
     )
 
 

@@ -54,6 +54,7 @@ class Settings:
     dnb: float = 0.35           # 0..1 micro dodge & burn strength (0 = off)
     skin_tone: float = 0.0      # 0..1 skin-tone shift strength (0 = off)
     skin_tone_index: int = 2    # index into SKIN_TONE_SWATCHES
+    skin_texture: float = 0.30  # 0..1 pore/texture restoration (0 = off)
 
 
 class Engine:
@@ -172,6 +173,79 @@ class Engine:
         return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
 
     @staticmethod
+    def _restore_texture(bgr_out: np.ndarray, bgr_orig: np.ndarray,
+                         mask: np.ndarray, amount: float) -> np.ndarray:
+        """Put skin texture back where smoothing (or a soft source) left it out.
+
+        Two sources of texture:
+        1. Real detail. Fine L detail the original still has and the processed
+           image lost is added back, so a sharp photo keeps its own pores
+           instead of gaining invented ones. At amount 1 nothing the processing
+           removed is left removed.
+        2. Synthesised pores, only where the original itself has almost no fine
+           detail (soft focus, low light, low quality). Sparse dark specks plus
+           fine grain at pore scale, luminance weighted (pores read strongest in
+           midtones, vanish in deep shadow and specular), broken up by a low
+           frequency density map so it never looks like uniform film grain, and
+           suppressed on edges so eyes, lips, nostrils and the hairline stay
+           untouched.
+        Colour (a/b) is never touched: colour noise is the tell that makes
+        restored skin look fake.
+        """
+        if amount <= 0.01:
+            return bgr_out
+        lab_o = cv2.cvtColor(bgr_orig, cv2.COLOR_BGR2LAB)
+        lab_n = cv2.cvtColor(bgr_out, cv2.COLOR_BGR2LAB)
+        L_o = lab_o[..., 0].astype(np.float32)
+        L_n = lab_n[..., 0].astype(np.float32)
+        h, w = L_n.shape
+
+        # 1. real fine detail the processing removed
+        hf_o = L_o - cv2.GaussianBlur(L_o, (0, 0), 1.6)
+        hf_n = L_n - cv2.GaussianBlur(L_n, (0, 0), 1.6)
+        missing = np.clip(hf_o - hf_n, -12.0, 12.0)
+
+        # 2. pores of our own, only where the source has no detail to keep
+        energy = cv2.GaussianBlur(np.abs(hf_o), (0, 0), 6.0)
+        deficit = np.clip(1.0 - energy / 3.0, 0.0, 1.0)
+
+        # noise is generated at a workable size, then scaled back up: keeps peak
+        # memory low on 24 MP files without changing the pore size much
+        ws = min(1.0, 2200.0 / max(h, w))
+        nh, nw = max(8, int(h * ws)), max(8, int(w * ws))
+        rng = np.random.RandomState(7)
+        specks = rng.randint(0, 256, (nh, nw), dtype=np.uint8).astype(np.float32) - 128.0
+        specks = cv2.GaussianBlur(specks, (0, 0), 1.1)
+        specks = np.clip(specks, 0, None)
+        specks /= (float(specks.std()) or 1.0)
+        specks = specks ** 1.25
+        grain = rng.randint(0, 256, (nh, nw), dtype=np.uint8).astype(np.float32) - 128.0
+        grain = cv2.GaussianBlur(grain, (0, 0), 0.6)
+        grain /= (float(grain.std()) or 1.0)
+        density = rng.randint(0, 256, (nh, nw), dtype=np.uint8).astype(np.float32) - 128.0
+        density = cv2.GaussianBlur(density, (0, 0), 30.0)
+        density /= (float(np.abs(density).mean()) + 1e-6)
+        pores = (specks + grain * 0.45) * (0.7 + 0.3 * np.clip(density, 0.0, 2.0) / 2.0) * 2.0
+        if (nh, nw) != (h, w):
+            pores = cv2.resize(pores, (w, h), interpolation=cv2.INTER_CUBIC)
+        pores = np.clip(pores, -10.0, 10.0)
+
+        # midtones show pores; deep shadow and specular highlights do not
+        mid = np.clip(1.0 - ((L_n - 140.0) / 150.0) ** 2, 0.15, 1.0)
+        # keep off feature edges (eyes, lips, nostrils, hairline)
+        gx = cv2.Sobel(L_n, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(L_n, cv2.CV_32F, 0, 1, ksize=3)
+        edge = np.clip(np.sqrt(gx * gx + gy * gy) / 60.0, 0.0, 1.0)
+        guard = (1.0 - edge) ** 2
+
+        m = np.clip((mask - 0.35) / 0.40, 0.0, 1.0) * guard * mid
+        delta = amount * (missing + pores * deficit) * m
+        # applied as an equal shift on B, G and R, so a pixel outside the skin
+        # mask comes back byte-identical and the colour never drifts
+        out = bgr_out.astype(np.float32) + delta[..., None]
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+    @staticmethod
     def _skin_tone(bgr: np.ndarray, mask: np.ndarray, target_lab, strength: float) -> np.ndarray:
         lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
         m = mask > 0.35
@@ -251,7 +325,7 @@ class Engine:
                 out[t:b, l:r] = roi
             outs.append(out[:, :, ::-1].copy())
 
-        if s.dnb > 0.01 or s.skin_tone > 0.01:
+        if s.dnb > 0.01 or s.skin_tone > 0.01 or s.skin_texture > 0.01:
             note("اللمسات الأخيرة")
             idx = max(0, min(s.skin_tone_index, len(SKIN_TONE_SWATCHES) - 1))
             try:
@@ -261,6 +335,8 @@ class Engine:
                         bgr_out = self._dnb(bgr_out, mask, s.dnb)
                     if s.skin_tone > 0.01:
                         bgr_out = self._skin_tone(bgr_out, mask, SKIN_TONE_SWATCHES[idx][1], s.skin_tone)
+                    if s.skin_texture > 0.01:
+                        bgr_out = self._restore_texture(bgr_out, rgb[:, :, ::-1], mask, s.skin_texture)
                     outs[i] = bgr_out
             except ModelLoadError:
                 self.skipped.append("اللمسات الأخيرة")
