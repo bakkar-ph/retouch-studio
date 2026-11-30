@@ -32,6 +32,7 @@ from .defects import (
     pick_main_face, whiten_teeth, clear_eye_whites,
 )
 from .chin import lift_fold
+from .clothes import smooth_clothes
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 PREVIEW_LONG_SIDE = 2000
@@ -324,15 +325,18 @@ class Pipeline:
 
     def run_full(self, bgr, settings: Settings, reshape: ReshapeSettings,
                  upscale: int, upscale_model: str, progress=None,
-                 keep_loaded: bool = False, defects=None) -> np.ndarray:
+                 keep_loaded: bool = False, defects=None, clothes: float = 0.0) -> np.ndarray:
         out = self.engine.process(bgr, settings, progress=progress, keep_loaded=keep_loaded)
         self.last_skipped = list(self.engine.skipped)
-        if defects is not None and defects.active():
+        if (defects is not None and defects.active()) or clothes > 0:
             if progress:
-                progress("معالجة العيوب (أسنان وعيون)")
+                progress("معالجة العيوب والملابس")
             pts = self.face_landmarks(out)
             if pts is not None:
-                out = apply_defects(out, pts, defects)
+                if defects is not None and defects.active():
+                    out = apply_defects(out, pts, defects)
+                if clothes > 0:
+                    out = smooth_clothes(out, pts, clothes)
         if reshape.active():
             if progress:
                 progress("إعادة التشكيل")
@@ -394,6 +398,8 @@ class MainWindow(QMainWindow):
         self.sld_dnb = self._slider(g, 2, "دودج وبيرن", 0, 100, 35)
         self.sld_tone = self._slider(g, 3, "توحيد لون البشرة", 0, 100, 0)
         self.sld_texture = self._slider(g, 4, "نسيج البشرة", 0, 100, 30)
+        self.sld_clothes = self._slider(g, 5, "تنعيم الملابس", 0, 100, 0)
+        self.sld_clothes.setToolTip("بينعّم تجاعيد القماش بس، وبيسيب الوش والبشرة والقصّات زي ما هي")
         self.sld_texture.setToolTip("يعيد ملمس البشرة والمسام، خصوصًا لو الصورة ناعمة أو الجودة مش واضحة")
         sw_grid = QGridLayout()
         sw_grid.setSpacing(2)
@@ -410,7 +416,7 @@ class MainWindow(QMainWindow):
             sw_grid.addWidget(btn, i // 3, i % 3)
             self.swatches.append(btn)
         self.swatches[2].setChecked(True)
-        g.addLayout(sw_grid, 5, 0, 1, 3)
+        g.addLayout(sw_grid, 6, 0, 1, 3)
         iv.addWidget(grp)
 
         self.grp_defects = grp_d = QGroupBox("معالجة العيوب — 5 نتايج تختار منهم")
@@ -694,7 +700,8 @@ class MainWindow(QMainWindow):
 
         def fn(progress):
             out = self.pipe.run_full(src, settings, reshape, factor, model,
-                                     progress=progress, defects=self.defect_choice)
+                                     progress=progress, defects=self.defect_choice,
+                                     clothes=self.sld_clothes.value() / 100.0)
             save_image(dst, out, exif, as_jpg)
             return dst
 
@@ -841,7 +848,8 @@ class MainWindow(QMainWindow):
 
         def fn(progress):
             return self.pipe.run_full(src, settings, reshape, factor, model,
-                                      progress=progress, defects=self.defect_choice)
+                                      progress=progress, defects=self.defect_choice,
+                                      clothes=self.sld_clothes.value() / 100.0)
 
         self.set_busy(True, msg)
         self.worker = Worker(fn)
@@ -942,7 +950,8 @@ class MainWindow(QMainWindow):
                         continue
                     out = self.pipe.run_full(img, settings, reshape, factor, model,
                                              progress=progress, keep_loaded=True,
-                                             defects=self.defect_choice)
+                                             defects=self.defect_choice,
+                                             clothes=self.sld_clothes.value() / 100.0)
                     suffix = ".jpg" if as_jpg else ".png"
                     save_image(out_dir / (p.stem + suffix), out, exif, as_jpg)
                     done += 1
