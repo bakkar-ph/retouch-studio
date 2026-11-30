@@ -218,9 +218,14 @@ class Pipeline:
             self._upscalers[model] = Upscaler(self.model_dir / fname)
         return self._upscalers[model]
 
+    def release_all(self):
+        if self._engine is not None:
+            self._engine.release_all()
+
     def run_full(self, bgr, settings: Settings, reshape: ReshapeSettings,
-                 upscale: int, upscale_model: str, progress=None) -> np.ndarray:
-        out = self.engine.process(bgr, settings, progress=progress)
+                 upscale: int, upscale_model: str, progress=None,
+                 keep_loaded: bool = False) -> np.ndarray:
+        out = self.engine.process(bgr, settings, progress=progress, keep_loaded=keep_loaded)
         self.last_skipped = list(self.engine.skipped)
         if reshape.active():
             if progress:
@@ -630,7 +635,8 @@ class MainWindow(QMainWindow):
                     if img is None:
                         failed.append(p.name)
                         continue
-                    out = self.pipe.run_full(img, settings, reshape, factor, model, progress=progress)
+                    out = self.pipe.run_full(img, settings, reshape, factor, model,
+                                             progress=progress, keep_loaded=True)
                     suffix = ".jpg" if as_jpg else ".png"
                     save_image(out_dir / (p.stem + suffix), out, exif, as_jpg)
                     done += 1

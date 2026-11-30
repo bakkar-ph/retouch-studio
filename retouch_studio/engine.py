@@ -108,6 +108,12 @@ class Engine:
         self._sync_helper()
         gc.collect()
 
+    def release_all(self):
+        """Drop every loaded model. Batch calls keep sessions alive across
+        photos with keep_loaded=True and release them here once at the end."""
+        self._release("face_detector_model", "local_detection_model",
+                      "local_inpainting_model", "generator_model", "skin_mask_model")
+
     def _sync_helper(self):
         h = self._helper
         h.face_detector_model = self.face_detector_model
@@ -268,11 +274,13 @@ class Engine:
     # ---- main entries ------------------------------------------------------
 
     def process(self, bgr: np.ndarray, s: Settings,
-                progress: Optional[Callable[[str], None]] = None) -> np.ndarray:
-        return self.process_batch([bgr], s, progress=progress)[0]
+                progress: Optional[Callable[[str], None]] = None,
+                keep_loaded: bool = False) -> np.ndarray:
+        return self.process_batch([bgr], s, progress=progress, keep_loaded=keep_loaded)[0]
 
     def process_batch(self, images, s: Settings,
-                      progress: Optional[Callable[[str], None]] = None) -> list:
+                      progress: Optional[Callable[[str], None]] = None,
+                      keep_loaded: bool = False) -> list:
         def note(msg):
             if progress:
                 progress(msg)
@@ -293,7 +301,8 @@ class Engine:
         except ModelLoadError:
             self.skipped.append("كشف الوجوه")
             rois_per_image = [[] for _ in rgbs]
-        self._release("face_detector_model")
+        if not keep_loaded:
+            self._release("face_detector_model")
 
         if s.heal > 0.01 and any(rois_per_image):
             note("إزالة الحبوب")
@@ -304,7 +313,8 @@ class Engine:
                         rois[i] = (cv2.addWeighted(roi, 1.0 - s.heal, healed, s.heal, 0), tblr)
             except ModelLoadError:
                 self.skipped.append("إزالة الحبوب")
-            self._release("local_detection_model", "local_inpainting_model")
+            if not keep_loaded:
+                self._release("local_detection_model", "local_inpainting_model")
 
         if s.smoothing > 0.01 and any(rois_per_image):
             note("تنعيم البشرة")
@@ -316,7 +326,8 @@ class Engine:
                         rois[i] = (self._smooth_with_loaded(roi, s.smoothing), tblr)
             except ModelLoadError:
                 self.skipped.append("تنعيم البشرة")
-            self._release("generator_model")
+            if not keep_loaded:
+                self._release("generator_model")
 
         outs = []
         for rgb, rois in zip(rgbs, rois_per_image):
@@ -340,7 +351,8 @@ class Engine:
                     outs[i] = bgr_out
             except ModelLoadError:
                 self.skipped.append("اللمسات الأخيرة")
-        self._release("skin_mask_model", "face_detector_model")
+        if not keep_loaded:
+            self._release("skin_mask_model", "face_detector_model")
         return outs
 
     def _smooth_with_loaded(self, roi_rgb: np.ndarray, degree: float) -> np.ndarray:
