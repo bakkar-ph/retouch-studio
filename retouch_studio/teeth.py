@@ -116,11 +116,25 @@ def _even_arch(bgr: np.ndarray, mask: np.ndarray, upper: bool,
     if len(teeth) < 2:
         return bgr
     rows = [_tooth_rows(mask, a, b) for a, b in teeth]
-    heights = np.array([r[1] - r[0] for r in rows if r is not None], np.float32)
-    if heights.size < 2:
+    heights = np.array([r[1] - r[0] if r else 0 for r in rows], np.float32)
+    if heights.size < 3:
         return bgr
-    target = float(np.median(heights))
+    # Teeth seen at a grazing angle near the mouth corner segment as thin
+    # slivers, and they wreck the median: on a real smile the heights came out
+    # as [6, 17, 18, 21, 20, 26, 20] with a 0.70 relative spread, so every tooth
+    # got warped. Only teeth that look like teeth take part.
+    top = float(heights.max())
+    plausible = heights >= max(8.0, 0.45 * top)
+    if plausible.sum() < 3:
+        return bgr
+    target = float(np.median(heights[plausible]))
     if target <= 0:
+        return bgr
+    # If the arch is already even there is nothing to fix, and any warp would
+    # only soften the teeth and pull the lip: leave the frame alone.
+    dev = np.abs(heights - target) / max(target, 1e-6)
+    spread = float(np.max(dev[plausible]))
+    if spread < 0.15:
         return bgr
 
     box = _band(mask)
@@ -142,9 +156,15 @@ def _even_arch(bgr: np.ndarray, mask: np.ndarray, upper: bool,
             continue
         ya, yb = r
         h = yb - ya
-        if h < 8 or h > 2.2 * target:
+        if h < 8:
             continue
-        sc = float(np.clip(target / h, 0.82, 1.25))
+        # a deviation past 60% is far more likely a bad measurement than a real
+        # tooth, and warping it is what made the result look worse than the
+        # original
+        d = abs(h - target) / max(target, 1e-6)
+        if d < 0.15 or d > 0.60:
+            continue
+        sc = float(np.clip(target / h, 0.92, 1.08))
         sc = 1.0 + (sc - 1.0) * float(np.clip(amount, 0, 1))
         a0, a1 = max(0, xa - bx0), min(cw, xb - bx0)
         if a1 <= a0:
@@ -165,7 +185,7 @@ def _even_arch(bgr: np.ndarray, mask: np.ndarray, upper: bool,
     sigma = max(2.0, cw * 0.03)
     scale_col = cv2.GaussianBlur(scale_col.reshape(1, -1), (0, 0), sigma).ravel()
     anchor_col = cv2.GaussianBlur(anchor_col.reshape(1, -1), (0, 0), sigma).ravel()
-    scale_col = np.clip(scale_col, 0.82, 1.25)
+    scale_col = np.clip(scale_col, 0.92, 1.08)
 
     crop = bgr[by0:by1, bx0:bx1]
     ch = by1 - by0
@@ -174,7 +194,7 @@ def _even_arch(bgr: np.ndarray, mask: np.ndarray, upper: bool,
     dy = (anchor_col[None, :] - yy) * (1.0 / scale_col[None, :] - 1.0)
     mapx = np.tile(np.arange(cw, dtype=np.float32)[None, :], (ch, 1))
     mapy = (yy + dy) - by0
-    warped = cv2.remap(crop, mapx, mapy.astype(np.float32), cv2.INTER_CUBIC,
+    warped = cv2.remap(crop, mapx, mapy.astype(np.float32), cv2.INTER_LANCZOS4,
                        borderMode=cv2.BORDER_REFLECT101)
 
     # the mask is soft, so a plain blur of it blends warped and original 50/50
@@ -216,7 +236,10 @@ def _dark_spots(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
     if not np.any(inside):
         return np.zeros(mask.shape, np.uint8)
     med = float(np.median(L[inside]))
-    dark = ((L < med - 15.0) & inside).astype(np.uint8)
+    # stay off the tooth border: a blob touching the edge is usually the
+    # outline of the tooth or the gum line, not decay
+    core = cv2.erode(inside.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+    dark = ((L < med - 20.0) & core).astype(np.uint8)
     if not np.any(dark):
         return dark
     n, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
@@ -236,6 +259,8 @@ def _dark_spots(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
         if tooth is None:
             continue
         tw, th = tooth
+        if area > 0.10 * tw * th:
+            continue
         # a seam runs the full height of the tooth; a whole-tooth shadow fills
         # its width. Neither is a cavity, and inpainting either smears the smile.
         if h > 0.7 * th or w > 0.85 * tw:
@@ -255,7 +280,7 @@ def repair_teeth(bgr: np.ndarray, pts, amount: float = 1.0) -> np.ndarray:
     if not np.any(spots):
         return bgr
     grow = cv2.dilate(spots, np.ones((3, 3), np.uint8), iterations=1)
-    filled = cv2.inpaint(bgr, grow, 4, cv2.INPAINT_TELEA)
+    filled = cv2.inpaint(bgr, grow, 2, cv2.INPAINT_TELEA)
     w = cv2.GaussianBlur(grow.astype(np.float32), (0, 0), 1.2) * mask
     w = np.clip(w * float(np.clip(amount, 0, 1)), 0, 1)[..., None]
     out = bgr.astype(np.float32) + (filled.astype(np.float32) - bgr.astype(np.float32)) * w
@@ -263,9 +288,15 @@ def repair_teeth(bgr: np.ndarray, pts, amount: float = 1.0) -> np.ndarray:
 
 
 def reconstruct(bgr: np.ndarray, pts, amount: float = 1.0) -> np.ndarray:
-    """Repair dark spots first, then even the heights."""
-    out = repair_teeth(bgr, pts, amount)
-    return even_teeth(out, pts, amount)
+    """Repair dark spots and chips. Geometry is deliberately NOT touched.
+
+    The height evening is kept in this module but is not part of what the app
+    offers: on five real smiles it made the mouth look worse than the original
+    (teeth shortened, gum line and lower lip dragged), because the tooth mask
+    leaks onto the lip at the corners and a warp cannot fix a measurement that
+    is wrong. Repair alone only fills pixels that are clearly decay.
+    """
+    return repair_teeth(bgr, pts, amount)
 
 
 def tooth_report(bgr: np.ndarray, pts) -> dict:
