@@ -12,7 +12,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal, QSettings, QRectF
+from PySide6.QtCore import Qt, QThread, Signal, QSettings, QRectF, QTimer
 from PySide6.QtGui import QImage, QPixmap, QColor, QPainter
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -91,6 +91,7 @@ class ImageView(QGraphicsView):
         super().__init__(parent)
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
+        self._user_zoomed = False
         self._item = QGraphicsPixmapItem()
         self._item.setTransformationMode(Qt.FastTransformation)
         self._scene.addItem(self._item)
@@ -115,23 +116,49 @@ class ImageView(QGraphicsView):
         pm = bgr_to_qpixmap(bgr)
         self._item.setPixmap(pm)
         self._scene.setSceneRect(QRectF(pm.rect()))
+        self._user_zoomed = False
         self.fit()
+        # a view that has not been laid out yet fits against a 0 px viewport and
+        # would leave the photo as a tiny tile in the corner: fit again once the
+        # layout has run, but never over a zoom the user asked for
+        QTimer.singleShot(0, self._fit_if_not_zoomed)
 
     def clear_image(self):
         self._item.setPixmap(QPixmap())
         self.resetTransform()
 
     def fit(self):
+        """Show the whole image (the ملاءمة button)."""
+        self._user_zoomed = False
+        self._apply_fit()
+
+    def _fit_if_not_zoomed(self):
+        if not self._user_zoomed:
+            self._apply_fit()
+
+    def _apply_fit(self):
         if not self.has_image():
+            return
+        vp = self.viewport()
+        if vp.width() < 40 or vp.height() < 40:
+            QTimer.singleShot(50, self._fit_if_not_zoomed)
             return
         self.resetTransform()
         self.fitInView(self._item, Qt.KeepAspectRatio)
         self.changed.emit()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # keep the photo fitted while the window is resized, unless the user has
+        # zoomed or panned deliberately
+        if not self._user_zoomed:
+            self._apply_fit()
+
     def actual_size(self):
         """1 image pixel = 1 screen pixel."""
         if not self.has_image():
             return
+        self._user_zoomed = True
         self.resetTransform()
         self.changed.emit()
 
@@ -139,6 +166,7 @@ class ImageView(QGraphicsView):
         if not self.has_image():
             return
         step = 1.25 if event.angleDelta().y() > 0 else 1 / 1.25
+        self._user_zoomed = True
         self.scale(step, step)
         self.changed.emit()
         event.accept()
@@ -594,8 +622,13 @@ class MainWindow(QMainWindow):
 
     def _preview_done(self, out):
         self._show(out, self.view_after)
-        self._sync_views(self.view_before, self.view_after)
+        self.fit_views()
+        cropped = self.view_after.image_size() != self.view_before.image_size()
         self.set_busy(False, "المعاينة جاهزة")
+        if cropped:
+            # the upscale preview is a 100% crop on purpose: say so, or it looks
+            # like the app cropped the photo
+            self.status.setText("المعاينة بتكبير: الجزء ده من الصورة بس، والملف المحفوظ كامل")
         self._warn_skipped()
 
     def _failed(self, tb: str):
