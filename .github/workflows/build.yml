@@ -51,7 +51,21 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Packaged app could not build its window (exit $($p.ExitCode))" }
 
       - name: Install NSIS
-        run: choco install nsis -y
+        shell: pwsh
+        run: |
+          $found = { (Test-Path "$env:ProgramFiles\NSIS\makensis.exe") -or (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe") }
+          for ($i = 1; $i -le 3; $i++) {
+            Write-Host "installing NSIS, attempt $i"
+            choco install nsis -y --no-progress
+            if (& $found) { break }
+            Start-Sleep -Seconds 20
+          }
+          if (-not (& $found)) {
+            Write-Host "Chocolatey did not deliver NSIS, trying winget"
+            winget install --id NSIS.NSIS -e --accept-source-agreements --accept-package-agreements --silent
+          }
+          if (-not (& $found)) { throw "NSIS could not be installed (choco feed and winget both failed)" }
+          Write-Host "NSIS installed"
 
       - name: Build installer
         shell: pwsh
