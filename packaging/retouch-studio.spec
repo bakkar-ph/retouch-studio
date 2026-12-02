@@ -19,9 +19,11 @@ a = Analysis(
         "retouch_studio", "retouch_studio.engine", "retouch_studio.reshape",
         "retouch_studio.upscale", "retouch_studio.cli",
         "onnxruntime", "mediapipe", "cv2",
+        # mediapipe.tasks.python.vision imports matplotlib.pyplot (drawing_utils)
+        "matplotlib", "matplotlib.pyplot", "matplotlib.backends.backend_agg",
     ],
     hookspath=[],
-    excludes=["torch", "torchvision", "PyQt5", "PyQt6", "tkinter", "matplotlib"],
+    excludes=["torch", "torchvision", "PyQt5", "PyQt6", "tkinter"],
     noarchive=False,
 )
 

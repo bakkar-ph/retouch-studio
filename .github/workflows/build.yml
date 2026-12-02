@@ -35,10 +35,18 @@ jobs:
       - name: Build app
         run: pyinstaller packaging/retouch-studio.spec --noconfirm
 
+      - name: Fetch a test portrait
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://storage.googleapis.com/mediapipe-assets/portrait.jpg -OutFile "$PWD\portrait.jpg"
+          (Get-Item portrait.jpg).Length
+
       - name: Smoke test the packaged app
         shell: pwsh
         run: |
           $env:RS_SELFTEST_OUT = "$PWD\selftest.txt"
+          $env:RS_SELFTEST_IMAGE = "$PWD\portrait.jpg"
+          $env:RS_SELFTEST_OUTIMG = "$PWD\selftest_out.png"
           $p = Start-Process -FilePath "dist\RetouchStudio\RetouchStudio.exe" -ArgumentList "--selftest" -Wait -PassThru
           if (Test-Path $env:RS_SELFTEST_OUT) { Get-Content $env:RS_SELFTEST_OUT }
           else { Write-Host "no selftest report written" }
@@ -88,6 +96,30 @@ jobs:
           & $makensis /DDIST_DIR="$full" packaging\installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit $LASTEXITCODE" }
 
+      - name: Install the installer silently and self-test the installed app
+        shell: pwsh
+        run: |
+          $inst = (Resolve-Path "packaging\RetouchStudio-Setup.exe").Path
+          $p = Start-Process -FilePath $inst -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "silent install failed (exit $($p.ExitCode))" }
+          $exe = "$env:ProgramFiles\Retouch Studio\RetouchStudio.exe"
+          if (-not (Test-Path $exe)) { throw "installed exe not found at $exe" }
+          $env:RS_SELFTEST_OUT = "$PWD\selftest_installed.txt"
+          $env:RS_SELFTEST_IMAGE = "$PWD\portrait.jpg"
+          $env:RS_SELFTEST_OUTIMG = "$PWD\selftest_out_installed.png"
+          $q = Start-Process -FilePath $exe -ArgumentList "--selftest" -Wait -PassThru
+          if (Test-Path $env:RS_SELFTEST_OUT) { Get-Content $env:RS_SELFTEST_OUT }
+          if ($q.ExitCode -ne 0) { throw "INSTALLED app failed its self-test (exit $($q.ExitCode))" }
+
+      - name: Keep self-test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest
+          path: |
+            selftest*.txt
+            selftest_out*.png
+
       - name: SHA-256
         shell: pwsh
         run: |
@@ -97,8 +129,8 @@ jobs:
       - name: Create pre-release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.6
-          name: Retouch Studio v0.1.6
+          tag_name: v0.1.7
+          name: Retouch Studio v0.1.7
           prerelease: true
           files: |
             RetouchStudio-Setup.exe
