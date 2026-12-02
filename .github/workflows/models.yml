@@ -1,0 +1,39 @@
+name: Build model assets
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/models]
+
+permissions:
+  contents: write
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install
+        run: |
+          pip install "numpy<2" onnx onnxscript onnxruntime fastprogress bottleneck nvidia-ml-py3 pyyaml matplotlib pandas requests scipy Pillow opencv-python-headless
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - uses: actions/checkout@v4
+      - name: Restormer (deblur), direct download with checksum
+        run: |
+          curl -L -o restormer_deblur.onnx https://huggingface.co/bihanikeshav/selects-onnx/resolve/main/restormer.onnx
+          echo "20298bbf3ad7597026e45edad08892403eac70f2441798529d5f16a1c502b664  restormer_deblur.onnx" | sha256sum -c -
+      - name: DeOldify Artistic to ONNX
+        run: |
+          git clone --depth 1 https://github.com/jantic/DeOldify /tmp/DeOldify
+          curl -L -o ColorizeArtistic_gen.pth https://huggingface.co/spensercai/DeOldify/resolve/main/ColorizeArtistic_gen.pth
+          test "$(stat -c %s ColorizeArtistic_gen.pth)" = "255144681"
+          python tools/export_deoldify.py /tmp/DeOldify ColorizeArtistic_gen.pth deoldify_artistic.onnx
+          ls -l deoldify_artistic.onnx
+          sha256sum deoldify_artistic.onnx
+      - name: Upload to the models-v1 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload models-v1 restormer_deblur.onnx deoldify_artistic.onnx --clobber --repo "$GITHUB_REPOSITORY"
